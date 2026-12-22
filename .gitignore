@@ -5,3 +5,4 @@ __pycache__/
 backend/invoiq.db
 .env
 .env.*
+.neon
