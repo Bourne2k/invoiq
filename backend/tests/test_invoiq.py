@@ -1,0 +1,428 @@
+import os
+import sys
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app.main import app
+from seed_data import seed_database
+
+
+@pytest.fixture(scope="module")
+def client():
+    seed_database(force_reset=False)
+    with TestClient(app) as c:
+        yield c
+
+
+@pytest.fixture(scope="module")
+def auth_headers(client):
+    res = client.post("/api/auth/demo-login")
+    assert res.status_code == 200
+    token = res.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_health_check(client):
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "healthy"
+
+
+def test_business_configs_and_workspaces(client, auth_headers):
+    cfg_res = client.get("/api/businesses/configs")
+    assert cfg_res.status_code == 200
+    archetypes = cfg_res.json()["archetypes"]
+    assert set(archetypes.keys()) == {
+        "retail_ecommerce",
+        "freelancer_agency",
+        "b2b_wholesale",
+        "service_repair",
+        "saas_subscription",
+    }
+
+    ws_res = client.get("/api/businesses", headers=auth_headers)
+    assert ws_res.status_code == 200
+    businesses = ws_res.json()
+    assert len(businesses) >= 3
+    names = [b["name"] for b in businesses]
+    assert "NovaTech Retail Electronics" in names
+    assert "PixelCraft Digital Studio" in names
+    assert "Apex Industrial Supplies" in names
+
+
+def test_gst_split_intrastate_vs_interstate_and_stock_deduction(client, auth_headers):
+    businesses = client.get("/api/businesses", headers=auth_headers).json()
+    retail_biz = next(b for b in businesses if b["business_type"] == "retail_ecommerce")
+    bid = retail_biz["id"]
+
+    clients = client.get(f"/api/businesses/{bid}/clients", headers=auth_headers).json()
+    intra_client = next(c for c in clients if c["state_code"] == retail_biz["state_code"])
+    inter_client = next(c for c in clients if c["state_code"] != retail_biz["state_code"])
+
+    catalog = client.get(f"/api/businesses/{bid}/catalog", headers=auth_headers).json()
+    item = next(it for it in catalog if it["stock_qty"] >= 5)
+    initial_stock = item["stock_qty"]
+
+    # 1. Intra-State Invoice -> CGST + SGST & Stock Deducted
+    inv1_res = client.post(
+        f"/api/businesses/{bid}/invoices",
+        headers=auth_headers,
+        json={
+            "client_id": intra_client["id"],
+            "doc_type": "invoice",
+            "status": "sent",
+            "items": [{
+                "catalog_item_id": item["id"],
+                "item_name": item["name"],
+                "hsn_sac_code": item["hsn_sac_code"],
+                "item_category": item["category"],
+                "quantity": 2,
+                "unit_label": "pcs",
+                "unit_price": 1000.0,
+                "discount_pct": 0.0,
+                "tax_rate": 18.0,
+            }],
+        },
+    )
+    assert inv1_res.status_code == 200
+    inv1 = inv1_res.json()
+    assert inv1["cgst_total"] == 180.0
+    assert inv1["sgst_total"] == 180.0
+    assert inv1["igst_total"] == 0.0
+    assert inv1["grand_total"] == 2360.0
+
+    # Verify stock deducted
+    updated_cat = client.get(f"/api/businesses/{bid}/catalog", headers=auth_headers).json()
+    updated_item = next(it for it in updated_cat if it["id"] == item["id"])
+    assert updated_item["stock_qty"] == initial_stock - 2
+
+    # 2. Inter-State Invoice -> IGST
+    inv2_res = client.post(
+        f"/api/businesses/{bid}/invoices",
+        headers=auth_headers,
+        json={
+            "client_id": inter_client["id"],
+            "doc_type": "invoice",
+            "status": "sent",
+            "items": [{
+                "item_name": "Interstate Test Item",
+                "hsn_sac_code": "8471",
+                "item_category": "Peripherals",
+                "quantity": 1,
+                "unit_label": "pcs",
+                "unit_price": 5000.0,
+                "discount_pct": 10.0,
+                "tax_rate": 18.0,
+            }],
+        },
+    )
+    assert inv2_res.status_code == 200
+    inv2 = inv2_res.json()
+    assert inv2["cgst_total"] == 0.0
+    assert inv2["sgst_total"] == 0.0
+    assert inv2["igst_total"] == 810.0
+    assert inv2["grand_total"] == 5310.0
+
+    # 3. Payment Logging (partial -> paid)
+    p1 = client.post(
+        f"/api/businesses/{bid}/invoices/{inv1['id']}/payments",
+        headers=auth_headers,
+        json={"amount": 1000.0, "payment_method": "UPI", "reference_number": "TEST-UPI-1"},
+    )
+    assert p1.status_code == 200
+    inv1_mid = client.get(f"/api/businesses/{bid}/invoices/{inv1['id']}", headers=auth_headers).json()
+    assert inv1_mid["status"] == "partial"
+
+    p2 = client.post(
+        f"/api/businesses/{bid}/invoices/{inv1['id']}/payments",
+        headers=auth_headers,
+        json={"amount": 1360.0, "payment_method": "NEFT", "reference_number": "TEST-NEFT-2"},
+    )
+    assert p2.status_code == 200
+    inv1_done = client.get(f"/api/businesses/{bid}/invoices/{inv1['id']}", headers=auth_headers).json()
+    assert inv1_done["status"] == "paid"
+
+    # Cleanup test invoices
+    client.delete(f"/api/businesses/{bid}/invoices/{inv1['id']}", headers=auth_headers)
+    client.delete(f"/api/businesses/{bid}/invoices/{inv2['id']}", headers=auth_headers)
+
+
+def test_pdf_themes_and_qr_generation(client, auth_headers):
+    businesses = client.get("/api/businesses", headers=auth_headers).json()
+    bid = businesses[0]["id"]
+    invs = client.get(f"/api/businesses/{bid}/invoices", headers=auth_headers).json()
+    inv_id = invs[0]["id"]
+
+    for theme in ("classic_corporate", "modern_minimal", "compact_pos"):
+        pdf_res = client.get(f"/api/businesses/{bid}/invoices/{inv_id}/pdf?theme={theme}", headers=auth_headers)
+        assert pdf_res.status_code == 200
+        assert pdf_res.headers["content-type"] == "application/pdf"
+        assert pdf_res.content[:4] == b"%PDF"
+        assert len(pdf_res.content) > 1500
+
+    qr_res = client.get(f"/api/businesses/{bid}/invoices/{inv_id}/qr", headers=auth_headers)
+    assert qr_res.status_code == 200
+    assert qr_res.headers["content-type"] == "image/png"
+    assert qr_res.content[:4] == b"\x89PNG"
+
+
+def test_all_deep_analytics_endpoints_across_workspaces(client, auth_headers):
+    businesses = client.get("/api/businesses", headers=auth_headers).json()
+    for biz in businesses[:3]:
+        bid = biz["id"]
+
+        ov = client.get(f"/api/analytics/{bid}/overview", headers=auth_headers)
+        assert ov.status_code == 200
+        ov_data = ov.json()
+        assert ov_data["total_revenue"] > 0
+        assert ov_data["invoice_count"] >= 100
+        assert len(ov_data["industry_kpis"]) >= 2
+
+        fc = client.get(f"/api/analytics/{bid}/forecast", headers=auth_headers)
+        assert fc.status_code == 200
+        fc_data = fc.json()
+        assert len([s for s in fc_data["series"] if s["is_forecast"]]) == 3
+        assert 0.0 <= fc_data["metrics"]["r2"] <= 1.0
+
+        rfm = client.get(f"/api/analytics/{bid}/rfm", headers=auth_headers)
+        assert rfm.status_code == 200
+        assert len(rfm.json()["clients"]) >= 8
+        assert len(rfm.json()["segment_summary"]) >= 2
+
+        par = client.get(f"/api/analytics/{bid}/pareto", headers=auth_headers)
+        assert par.status_code == 200
+        assert len(par.json()["clients_pareto"]) >= 5
+        assert len(par.json()["products_pareto"]) >= 5
+
+        cf = client.get(f"/api/analytics/{bid}/cashflow", headers=auth_headers)
+        assert cf.status_code == 200
+        assert len(cf.json()["aging_buckets"]) == 5
+        assert len(cf.json()["client_reliability"]) >= 8
+
+        prof = client.get(f"/api/analytics/{bid}/profitability", headers=auth_headers)
+        assert prof.status_code == 200
+        assert len(prof.json()["by_category"]) >= 3
+        assert prof.json()["discount_erosion_total"] >= 0
+
+        anom = client.get(f"/api/analytics/{bid}/anomalies", headers=auth_headers)
+        assert anom.status_code == 200
+        assert len(anom.json()["insights"]) >= 3
+
+        tax_csv = client.get(f"/api/analytics/{bid}/tax-export.csv", headers=auth_headers)
+        assert tax_csv.status_code == 200
+        assert "Invoice No,Issue Date" in tax_csv.text
+
+
+def test_phase_a_upi_validation_export_lut_credit_notes_and_followup(client, auth_headers):
+    headers = auth_headers
+    bizs = client.get("/api/businesses", headers=headers).json()
+    agency = next(b for b in bizs if b["business_type"] == "freelancer_agency")
+    bid = agency["id"]
+
+    # 1. Invalid UPI ID rejected cleanly with HTTP 400
+    bad_upi = client.put(f"/api/businesses/{bid}", headers=headers, json={"upi_id": "invalid-upi-format"})
+    assert bad_upi.status_code == 400
+
+    # 2. Valid UPI ID + LUT ARN accepted
+    good_upi = client.put(
+        f"/api/businesses/{bid}",
+        headers=headers,
+        json={"upi_id": "pixelcraft.studio@okicici", "upi_qr_lock_amount": True, "lut_arn": "AD240426008192X"},
+    )
+    assert good_upi.status_code == 200
+    assert good_upi.json()["upi_id"] == "pixelcraft.studio@okicici"
+
+    # 3. Foreign Export Invoice under LUT (0% GST, USD, FX rate 84.5)
+    clients = client.get(f"/api/businesses/{bid}/clients", headers=headers).json()
+    foreign_cl = next((c for c in clients if c["state_code"] == "96"), clients[0])
+    ex_res = client.post(
+        f"/api/businesses/{bid}/invoices",
+        headers=headers,
+        json={
+            "client_id": foreign_cl["id"],
+            "doc_type": "invoice",
+            "status": "sent",
+            "supply_type": "export_lut",
+            "currency": "USD",
+            "exchange_rate": 84.5,
+            "items": [
+                {
+                    "item_name": "SaaS Architecture Advisory",
+                    "hsn_sac_code": "998314",
+                    "item_category": "Engineering",
+                    "quantity": 1,
+                    "unit_label": "sprint",
+                    "unit_price": 2000.0,
+                    "discount_pct": 0.0,
+                    "tax_rate": 18.0,  # should be forced to 0% under export_lut
+                }
+            ],
+        },
+    )
+    assert ex_res.status_code == 200
+    ex_inv = ex_res.json()
+    assert ex_inv["tax_total"] == 0.0
+    assert ex_inv["igst_total"] == 0.0
+    assert ex_inv["grand_total"] == 2000.0
+    assert ex_inv["currency"] == "USD"
+    assert ex_inv["supply_type"] == "export_lut"
+
+    # Foreign USD invoice must NOT return a domestic INR UPI QR
+    qr_foreign = client.get(f"/api/businesses/{bid}/invoices/{ex_inv['id']}/qr", headers=headers)
+    assert qr_foreign.status_code == 400
+
+    # Export LUT PDF renders cleanly
+    pdf_ex = client.get(f"/api/businesses/{bid}/invoices/{ex_inv['id']}/pdf", headers=headers)
+    assert pdf_ex.status_code == 200
+    assert pdf_ex.content[:4] == b"%PDF"
+
+    # 4. Issue Credit Note against the export invoice
+    cn_res = client.post(
+        f"/api/businesses/{bid}/invoices/{ex_inv['id']}/credit-note",
+        headers=headers,
+        json={
+            "credit_reason": "Service Scope Reduction",
+            "restore_stock": False,
+            "items": [
+                {
+                    "item_name": "SaaS Architecture Advisory",
+                    "hsn_sac_code": "998314",
+                    "item_category": "Engineering",
+                    "quantity": 0.25,
+                    "unit_label": "sprint",
+                    "unit_price": 2000.0,
+                    "discount_pct": 0.0,
+                    "tax_rate": 0.0,
+                }
+            ],
+        },
+    )
+    assert cn_res.status_code == 200
+    cn = cn_res.json()
+    assert cn["doc_type"] == "credit_note"
+    assert cn["grand_total"] == 500.0
+    assert cn["parent_invoice_id"] == ex_inv["id"]
+
+    # Credit Note PDF renders cleanly
+    pdf_cn = client.get(f"/api/businesses/{bid}/invoices/{cn['id']}/pdf", headers=headers)
+    assert pdf_cn.status_code == 200
+    assert pdf_cn.content[:4] == b"%PDF"
+
+    # 5. Escalating Follow-Up Playbook returns 5 stages with wa.me and mailto links
+    fu = client.get(f"/api/businesses/{bid}/invoices/{ex_inv['id']}/followup", headers=headers)
+    assert fu.status_code == 200
+    fu_data = fu.json()
+    assert fu_data["balance_due"] == 1500.0  # 2000 - 500 credit note!
+    assert len(fu_data["stages"]) == 5
+    assert fu_data["stages"][0]["whatsapp_url"].startswith("https://wa.me/")
+    assert fu_data["stages"][0]["mailto_url"].startswith("mailto:")
+
+    # 6. Deleting parent invoice while Credit Note exists returns clean HTTP 400 (not 500)
+    blocked_del = client.delete(f"/api/businesses/{bid}/invoices/{ex_inv['id']}", headers=headers)
+    assert blocked_del.status_code == 400
+
+    # Cleanup test Credit Note then parent Export Invoice
+    assert client.delete(f"/api/businesses/{bid}/invoices/{cn['id']}", headers=headers).status_code == 200
+    assert client.delete(f"/api/businesses/{bid}/invoices/{ex_inv['id']}", headers=headers).status_code == 200
+
+
+def test_phase_b_growth_hub_goals_cashflow_deep_and_gstr1(client, auth_headers):
+    headers = auth_headers
+    bizs = client.get("/api/businesses", headers=headers).json()
+    agency = next(b for b in bizs if b["business_type"] == "freelancer_agency")
+    bid = agency["id"]
+
+    # 1. Growth & Aspirations Hub
+    gh_res = client.get(f"/api/analytics/{bid}/growth-hub", headers=headers)
+    assert gh_res.status_code == 200
+    gh = gh_res.json()
+    assert 0 <= gh["health_scorecard"]["total_score"] <= 100
+    assert len(gh["health_scorecard"]["pillars"]) == 5
+    assert len(gh["milestones"]) == 6
+    assert len(gh["top_levers"]) >= 1
+    assert gh["forecast_confidence"]["tier"] in ("High", "Moderate", "Low (Volatile)")
+    assert gh["attainment"]["export_revenue"] > 0
+    assert "annual_revenue" in gh["simulator_baseline"]
+    assert "open_quotes_count" in gh["quote_funnel"]
+
+    # 2. Save Custom Revenue/Margin Goals & Verify Persistence
+    put_res = client.put(
+        f"/api/analytics/{bid}/goals",
+        headers=headers,
+        json={
+            "monthly_revenue_target": 650000.0,
+            "quarterly_revenue_target": 1950000.0,
+            "annual_revenue_target": 7800000.0,
+            "target_gross_margin_pct": 55.0,
+            "target_dso_days": 15.0,
+            "milestone_label": "Hit ₹78L Annual Run-Rate",
+        },
+    )
+    assert put_res.status_code == 200
+    assert put_res.json()["goals"]["monthly_revenue_target"] == 650000.0
+
+    gh2 = client.get(f"/api/analytics/{bid}/growth-hub", headers=headers).json()
+    assert gh2["goals"]["monthly_revenue_target"] == 650000.0
+    assert gh2["goals"]["milestone_label"] == "Hit ₹78L Annual Run-Rate"
+
+    # 3. Deep Cash Flow: 13-Week Rolling Inflow + Profit-vs-Cash Gap + Operational Alerts
+    cf_res = client.get(f"/api/analytics/{bid}/cashflow-deep", headers=headers)
+    assert cf_res.status_code == 200
+    cf = cf_res.json()
+    assert len(cf["rolling_13_weeks"]) == 13
+    assert len(cf["profit_vs_cash"]) >= 6
+    assert isinstance(cf["operational_alerts"], list)
+    assert cf["total_13w_expected"] >= 0
+
+    # 4. CA-Ready GSTR-1 Pack (Table 12 HSN, B2B, Exports 6A, Credit Notes 9B, Net Liability)
+    gstr_res = client.get(f"/api/analytics/{bid}/gstr1", headers=headers)
+    assert gstr_res.status_code == 200
+    gstr = gstr_res.json()
+    assert gstr["counts"]["exports"] >= 6
+    assert gstr["counts"]["credit_notes"] >= 2
+    assert gstr["counts"]["hsn_rows"] >= 1
+    assert gstr["net_liability"]["outward_taxable"] > 0
+    assert gstr["net_liability"]["credit_note_taxable"] > 0
+    assert gstr["net_liability"]["net_taxable"] == round(
+        gstr["net_liability"]["outward_taxable"] - gstr["net_liability"]["credit_note_taxable"], 2
+    )
+
+    # 5. GSTR-1 CSV Exports across all 4 sections
+    for section, expected_header in [
+        ("hsn", "HSN/SAC,Description,UQC"),
+        ("b2b", "GSTIN,GSTIN Valid,Receiver Name"),
+        ("exports", "Invoice No,Date,Client,Country,Export Type"),
+        ("credit_notes", "Credit Note No,Date,Original Invoice"),
+    ]:
+        csv_res = client.get(f"/api/analytics/{bid}/gstr1-export.csv?section={section}", headers=headers)
+        assert csv_res.status_code == 200
+        assert expected_header in csv_res.text
+
+
+def test_phase_c_unified_spa_and_pwa_assets(client):
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["unified_spa"] is True
+
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "InvoIQ" in root.text
+
+    manifest = client.get("/manifest.json")
+    assert manifest.status_code == 200
+    m = manifest.json()
+    assert m["display"] == "standalone"
+    sizes = {ic["sizes"] for ic in m["icons"]}
+    assert {"192x192", "512x512"}.issubset(sizes)
+
+    sw = client.get("/sw.js")
+    assert sw.status_code == 200
+    assert "invoiq-shell" in sw.text
+    assert sw.headers.get("service-worker-allowed") == "/"
+
+    for icon_path in ("/icons/icon-192.png", "/icons/icon-512.png", "/apple-touch-icon.png"):
+        ic = client.get(icon_path)
+        assert ic.status_code == 200
+        assert ic.content[:4] == b"\x89PNG"

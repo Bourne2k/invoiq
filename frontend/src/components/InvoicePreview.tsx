@@ -1,0 +1,345 @@
+import React from 'react';
+import { Globe, Landmark, QrCode } from 'lucide-react';
+import { formatINR } from '../api';
+import { BusinessConfigSpec, BusinessProfile, Client, InvoiceItem } from '../types';
+
+interface Props {
+  business: BusinessProfile;
+  config: BusinessConfigSpec;
+  client: Client | null;
+  docType: string;
+  supplyType: string;
+  currency: string;
+  exchangeRate: number;
+  invoiceNumber: string;
+  issueDate: string;
+  dueDate: string;
+  items: InvoiceItem[];
+  cartDiscountPct: number;
+  extraCharges: Record<string, number>;
+  metadata: Record<string, any>;
+  notes: string;
+  terms: string;
+  theme: 'classic_corporate' | 'modern_minimal' | 'compact_pos';
+}
+
+export const InvoicePreview: React.FC<Props> = ({
+  business,
+  config,
+  client,
+  docType,
+  supplyType,
+  currency,
+  exchangeRate,
+  invoiceNumber,
+  issueDate,
+  dueDate,
+  items,
+  cartDiscountPct,
+  extraCharges,
+  metadata,
+  notes,
+  terms,
+  theme,
+}) => {
+  const zeroRated = supplyType === 'export_lut' || supplyType === 'exempt';
+  let subtotal = 0;
+  let discountTotal = 0;
+  let taxTotal = 0;
+
+  const computedLines = items.map((it) => {
+    const gross = Number(it.quantity || 0) * Number(it.unit_price || 0);
+    const disc = gross * (Number(it.discount_pct || 0) / 100);
+    const afterItemDisc = gross - disc;
+    const cartDisc = afterItemDisc * (Number(cartDiscountPct || 0) / 100);
+    const taxable = afterItemDisc - cartDisc;
+    const effRate = zeroRated ? 0 : Number(it.tax_rate || 0);
+    const tax = taxable * (effRate / 100);
+    subtotal += gross;
+    discountTotal += disc + cartDisc;
+    taxTotal += tax;
+    return { ...it, effective_tax_rate: effRate, line_total: taxable + tax };
+  });
+
+  const isIntra =
+    supplyType === 'domestic' &&
+    (!client || (business.state_code === client.state_code && client.state_code !== '96'));
+  const cgst = !zeroRated && isIntra ? taxTotal / 2 : 0;
+  const sgst = !zeroRated && isIntra ? taxTotal / 2 : 0;
+  const igst = !zeroRated && !isIntra ? taxTotal : 0;
+
+  let extraSum = 0;
+  Object.entries(extraCharges).forEach(([k, v]) => {
+    const val = Number(v || 0);
+    if (k.toLowerCase().includes('deduction') || k.toLowerCase().includes('retainer')) {
+      extraSum -= Math.abs(val);
+    } else {
+      extraSum += val;
+    }
+  });
+
+  const tdsPct = Number(metadata?.tds_pct || 0);
+  const tdsAmt = tdsPct > 0 ? (subtotal - discountTotal) * (tdsPct / 100) : 0;
+  const grandTotal = Math.max(0, subtotal - discountTotal + taxTotal + extraSum - tdsAmt);
+
+  const docTitle =
+    supplyType === 'export_lut' && docType === 'invoice'
+      ? 'EXPORT INVOICE (LUT)'
+      : docType === 'quote'
+      ? 'QUOTATION'
+      : docType === 'proforma'
+      ? 'PROFORMA INVOICE'
+      : 'TAX INVOICE';
+
+  const accent = business.theme_color || '#1E3A8A';
+  const curr = (currency || business.currency || 'INR').toUpperCase();
+  const hasRealUpi = Boolean(business.upi_id && business.upi_id.includes('@')) && curr === 'INR';
+
+  const supplyBadge =
+    supplyType === 'export_lut'
+      ? 'Export under LUT (0% GST Zero-Rated)'
+      : supplyType === 'export_igst'
+      ? 'Export with IGST'
+      : supplyType === 'exempt'
+      ? 'Non-GST / Tax-Exempt (0%)'
+      : isIntra
+      ? 'Intra-State Supply (CGST + SGST)'
+      : 'Inter-State Supply (IGST)';
+
+  if (theme === 'compact_pos') {
+    return (
+      <div className="mx-auto max-w-[330px] bg-white border-2 border-dashed border-slate-300 rounded-lg p-5 font-mono text-xs text-slate-800 shadow-md">
+        <div className="text-center border-b border-dashed border-slate-300 pb-3">
+          <div className="font-bold text-sm uppercase">{business.name}</div>
+          <div className="text-[10px] text-slate-500 mt-0.5">{business.address}</div>
+          {business.gstin_or_tax_id && <div className="text-[10px]">GSTIN: {business.gstin_or_tax_id}</div>}
+          <div className="mt-2 font-bold">{docTitle} #{invoiceNumber || 'AUTO'}</div>
+          <div className="text-[10px] text-slate-500">Date: {issueDate} | Due: {dueDate}</div>
+          <div className="text-[10px]">Cust: {client ? client.name : 'Walk-in Customer'}</div>
+        </div>
+        <div className="py-2 border-b border-dashed border-slate-300 space-y-1.5">
+          {computedLines.map((it, idx) => (
+            <div key={idx} className="flex justify-between gap-2">
+              <div className="truncate">
+                {it.item_name || 'Item'} <span className="text-slate-400">x{it.quantity}</span>
+              </div>
+              <div className="font-semibold">{formatINR(it.line_total, curr)}</div>
+            </div>
+          ))}
+        </div>
+        <div className="py-2 space-y-1 border-b border-dashed border-slate-300">
+          <div className="flex justify-between"><span>Subtotal</span><span>{formatINR(subtotal, curr)}</span></div>
+          {discountTotal > 0 && <div className="flex justify-between text-emerald-700"><span>Discount</span><span>-{formatINR(discountTotal, curr)}</span></div>}
+          <div className="flex justify-between"><span>Tax</span><span>{formatINR(taxTotal, curr)}</span></div>
+          <div className="flex justify-between font-bold text-sm pt-1 border-t border-slate-200">
+            <span>TOTAL</span><span>{formatINR(grandTotal, curr)}</span>
+          </div>
+        </div>
+        {hasRealUpi && (
+          <div className="pt-3 flex flex-col items-center text-center">
+            <div className="p-2 border border-slate-300 rounded bg-slate-50">
+              <QrCode className="w-16 h-16 text-slate-800" />
+            </div>
+            <div className="text-[10px] text-slate-600 mt-1.5">Scan UPI QR ({business.upi_id})</div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const isMinimal = theme === 'modern_minimal';
+
+  return (
+    <div className="bg-white rounded-xl border border-slate-200 shadow-md overflow-hidden text-xs text-slate-800">
+      {/* Header */}
+      <div
+        className="px-6 py-5 flex justify-between items-start gap-4"
+        style={isMinimal ? { borderBottom: `3px solid ${accent}` } : { backgroundColor: accent, color: '#ffffff' }}
+      >
+        <div>
+          <div className="text-lg font-bold tracking-tight" style={isMinimal ? { color: accent } : {}}>
+            {business.name}
+          </div>
+          <div className={`text-[11px] mt-0.5 max-w-xs ${isMinimal ? 'text-slate-500' : 'text-white/80'}`}>
+            {business.address}
+          </div>
+          {business.gstin_or_tax_id && (
+            <div className={`text-[11px] mt-1 font-medium ${isMinimal ? 'text-slate-600' : 'text-white/90'}`}>
+              GSTIN: {business.gstin_or_tax_id} (State {business.state_code})
+            </div>
+          )}
+        </div>
+        <div className="text-right">
+          <div className="text-base font-extrabold tracking-wide" style={isMinimal ? { color: accent } : {}}>
+            {docTitle}
+          </div>
+          <div className={`text-[11px] mt-1 ${isMinimal ? 'text-slate-600' : 'text-white/90'}`}>
+            No: <span className="font-semibold">{invoiceNumber || 'AUTO-GENERATED'}</span>
+          </div>
+          <div className={`text-[11px] ${isMinimal ? 'text-slate-500' : 'text-white/80'}`}>
+            Issue: {issueDate} &middot; Due: {dueDate}
+          </div>
+        </div>
+      </div>
+
+      {/* LUT Export Declaration Banner */}
+      {supplyType === 'export_lut' && (
+        <div className="mx-6 mt-3 px-3 py-2 rounded-lg bg-blue-50 border border-blue-200 text-[10px] text-blue-900 flex items-center gap-2">
+          <Globe className="w-4 h-4 text-blue-600 shrink-0" />
+          <span>
+            <b>SUPPLY MEANT FOR EXPORT UNDER LUT WITHOUT PAYMENT OF IGST (0% GST).</b>
+            {business.lut_arn ? ` LUT ARN: ${business.lut_arn}` : ' (Add LUT ARN in Workspace Settings)'}
+          </span>
+        </div>
+      )}
+
+      {/* Bill To & Dynamic Metadata */}
+      <div className="px-6 py-4 grid grid-cols-2 gap-4 border-b border-slate-100 bg-slate-50/50">
+        <div>
+          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Bill To</div>
+          {client ? (
+            <div className="mt-1">
+              <div className="font-bold text-slate-900 text-sm">{client.company_name || client.name}</div>
+              {client.company_name && <div className="text-slate-600">Attn: {client.name}</div>}
+              <div className="text-slate-500 text-[11px]">{client.billing_address}</div>
+              <div className="text-slate-600 text-[11px] mt-0.5">
+                {client.state_code === '96' ? `${client.country || 'Export'} (Code 96)` : `State: ${client.state_code}`}
+                {client.tax_id ? ` • Tax ID: ${client.tax_id}` : ''}
+              </div>
+            </div>
+          ) : (
+            <div className="mt-1 text-slate-400 italic">Select a client on the left...</div>
+          )}
+        </div>
+        <div className="text-right space-y-0.5">
+          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Supply & Workspace Details</div>
+          <div className="text-[11px] font-semibold text-blue-700">{supplyBadge}</div>
+          {curr !== (business.currency || 'INR').toUpperCase() && (
+            <div className="text-[11px] text-teal-700 font-medium">
+              Currency: {curr} (1 {curr} = {formatINR(exchangeRate, business.currency)})
+            </div>
+          )}
+          {config.header_fields.map((hf) =>
+            metadata[hf.key] ? (
+              <div key={hf.key} className="text-[11px] text-slate-600">
+                <span className="font-medium">{hf.label}:</span> {metadata[hf.key]}
+              </div>
+            ) : null
+          )}
+        </div>
+      </div>
+
+      {/* Items Table */}
+      <div className="px-6 py-4">
+        <table className="w-full text-left border-collapse">
+          <thead>
+            <tr className="border-b border-slate-200 text-[10px] uppercase text-slate-500">
+              <th className="py-2 pr-2">Item</th>
+              <th className="py-2 px-2">{config.tax_code_label}</th>
+              <th className="py-2 px-2 text-right">Qty</th>
+              <th className="py-2 px-2 text-right">Rate</th>
+              <th className="py-2 px-2 text-right">Disc%</th>
+              <th className="py-2 px-2 text-right">Tax%</th>
+              <th className="py-2 pl-2 text-right">Total</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {computedLines.map((it, idx) => (
+              <tr key={idx}>
+                <td className="py-2 pr-2 font-medium text-slate-800">{it.item_name || 'Untitled item'}</td>
+                <td className="py-2 px-2 text-slate-500">{it.hsn_sac_code || '-'}</td>
+                <td className="py-2 px-2 text-right">{it.quantity} {it.unit_label}</td>
+                <td className="py-2 px-2 text-right">{formatINR(it.unit_price, curr)}</td>
+                <td className="py-2 px-2 text-right">{it.discount_pct}%</td>
+                <td className="py-2 px-2 text-right">{it.effective_tax_rate}%</td>
+                <td className="py-2 pl-2 text-right font-semibold">{formatINR(it.line_total, curr)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Bottom Totals & Real UPI QR or Wire Details */}
+      <div className="px-6 pb-5 grid grid-cols-12 gap-4 items-start">
+        <div className="col-span-6">
+          {hasRealUpi ? (
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center gap-3">
+              <div className="p-1.5 bg-white rounded border border-slate-200">
+                <QrCode className="w-12 h-12 text-slate-800" />
+              </div>
+              <div>
+                <div className="font-bold text-slate-800 text-[11px]">UPI Instant Pay QR</div>
+                <div className="text-[10px] font-mono text-blue-700">{business.upi_id}</div>
+                <div className="text-[10px] text-slate-500">
+                  {business.upi_qr_lock_amount !== false ? 'Exact balance pre-filled in PDF' : 'Open amount in UPI app'}
+                </div>
+              </div>
+            </div>
+          ) : business.bank_details ? (
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-start gap-2.5">
+              <Landmark className="w-5 h-5 text-slate-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold text-slate-800 text-[11px]">
+                  {curr !== 'INR' ? 'International Wire / SWIFT Details' : 'Bank Transfer Details'}
+                </div>
+                <div className="text-[10px] text-slate-600 mt-0.5 leading-relaxed">{business.bank_details}</div>
+              </div>
+            </div>
+          ) : (
+            <div className="p-3 rounded-lg bg-slate-50 border border-dashed border-slate-300 text-[10px] text-slate-500">
+              {curr !== 'INR'
+                ? 'UPI QR is automatically hidden on foreign-currency invoices. Add SWIFT/Bank details in Workspace Settings.'
+                : 'No UPI ID configured — QR hidden on PDF. Add your real UPI ID in Workspace Settings.'}
+            </div>
+          )}
+        </div>
+
+        <div className="col-span-6 space-y-1 text-[11px]">
+          <div className="flex justify-between"><span className="text-slate-500">Subtotal</span><span>{formatINR(subtotal, curr)}</span></div>
+          {discountTotal > 0 && (
+            <div className="flex justify-between text-emerald-700"><span>Discounts</span><span>-{formatINR(discountTotal, curr)}</span></div>
+          )}
+          {supplyType === 'export_lut' ? (
+            <div className="flex justify-between text-blue-700"><span>GST (Export LUT 0%)</span><span>{formatINR(0, curr)}</span></div>
+          ) : supplyType === 'exempt' ? (
+            <div className="flex justify-between text-slate-500"><span>Tax (Exempt 0%)</span><span>{formatINR(0, curr)}</span></div>
+          ) : isIntra ? (
+            <>
+              <div className="flex justify-between"><span className="text-slate-500">CGST</span><span>{formatINR(cgst, curr)}</span></div>
+              <div className="flex justify-between"><span className="text-slate-500">SGST</span><span>{formatINR(sgst, curr)}</span></div>
+            </>
+          ) : (
+            <div className="flex justify-between"><span className="text-slate-500">IGST</span><span>{formatINR(igst, curr)}</span></div>
+          )}
+          {Object.entries(extraCharges).map(([k, v]) =>
+            v ? (
+              <div key={k} className="flex justify-between">
+                <span className="text-slate-500 capitalize">{k.replace(/_/g, ' ')}</span>
+                <span>{formatINR(v, curr)}</span>
+              </div>
+            ) : null
+          )}
+          {tdsAmt > 0 && (
+            <div className="flex justify-between text-amber-700"><span>TDS Withholding ({tdsPct}%)</span><span>-{formatINR(tdsAmt, curr)}</span></div>
+          )}
+          <div className="flex justify-between font-bold text-sm pt-2 mt-1 border-t border-slate-200" style={{ color: accent }}>
+            <span>Grand Total</span>
+            <span>{formatINR(grandTotal, curr)}</span>
+          </div>
+          {curr !== (business.currency || 'INR').toUpperCase() && (
+            <div className="text-right text-[10px] text-slate-500">
+              ≈ {formatINR(grandTotal * exchangeRate, business.currency)} in analytics base currency
+            </div>
+          )}
+        </div>
+      </div>
+
+      {(notes || terms) && (
+        <div className="px-6 py-3 bg-slate-50 border-t border-slate-100 text-[10px] text-slate-500 space-y-1">
+          {notes && <div><span className="font-semibold text-slate-700">Notes:</span> {notes}</div>}
+          {terms && <div><span className="font-semibold text-slate-700">Terms:</span> {terms}</div>}
+        </div>
+      )}
+    </div>
+  );
+};

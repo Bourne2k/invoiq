@@ -1,0 +1,26 @@
+{
+  "name": "InvoIQ — Adaptive Multi-Business Invoicing & Deep Sales Intelligence",
+  "short_name": "InvoIQ",
+  "description": "Config-driven multi-business GST/Export invoicing, Credit Notes, 1-Click Follow-Ups, Entrepreneur Growth Hub, and CA-Ready GSTR-1 Intelligence.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0F172A",
+  "theme_color": "#1E3A8A",
+  "categories": ["business", "finance", "productivity"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

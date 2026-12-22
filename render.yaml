@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: invoiq
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: INVOIQ_JWT_SECRET
+        generateValue: true
+      - key: INVOIQ_DATABASE_URL
+        sync: false

@@ -1,0 +1,850 @@
+import json
+import re
+from datetime import date, timedelta
+from typing import Dict, List, Optional
+from urllib.parse import quote
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy.orm import Session, joinedload
+from ..auth import get_current_user
+from ..business_configs import SUPPORTED_CURRENCIES, get_business_config, validate_upi_id
+from ..database import get_db
+from ..models import AuditLog, BusinessProfile, CatalogItem, Client, Invoice, InvoiceItem, Payment, User
+from ..pdf_service import generate_invoice_pdf, generate_payment_qr_bytes
+from ..schemas import CreditNoteCreate, InvoiceCreate, InvoiceOut, InvoiceUpdate, PaymentCreate, PaymentOut
+
+router = APIRouter(prefix="/api/businesses/{business_id}/invoices", tags=["Invoices & Payments"])
+
+
+def _verify_biz(db: Session, business_id: int, user_id: int) -> BusinessProfile:
+    biz = db.query(BusinessProfile).filter(
+        BusinessProfile.id == business_id, BusinessProfile.user_id == user_id
+    ).first()
+    if not biz:
+        raise HTTPException(status_code=404, detail="Business workspace not found")
+    return biz
+
+
+def _generate_invoice_number(db: Session, biz: BusinessProfile, doc_type: str) -> str:
+    prefix = {"invoice": "INV", "quote": "QT", "proforma": "PI", "credit_note": "CN"}.get(doc_type, "INV")
+    initials = "".join(w[0].upper() for w in biz.name.split()[:2]) or "IQ"
+    count = db.query(Invoice).filter(Invoice.business_id == biz.id, Invoice.doc_type == doc_type).count() + 1
+    candidate = f"{prefix}-{initials}-{date.today().year}-{count:04d}"
+    while db.query(Invoice).filter(Invoice.business_id == biz.id, Invoice.invoice_number == candidate).first():
+        count += 1
+        candidate = f"{prefix}-{initials}-{date.today().year}-{count:04d}"
+    return candidate
+
+
+def _compute_totals(
+    biz: BusinessProfile,
+    client: Client,
+    items_in,
+    cart_discount_pct: float,
+    extra_charges: Dict[str, float],
+    metadata: Dict,
+    supply_type: str = "domestic",
+):
+    subtotal = 0.0
+    item_discount_total = 0.0
+    tax_total = 0.0
+    computed_items = []
+    zero_rated = supply_type in ("export_lut", "exempt")
+
+    for it in items_in:
+        gross = float(it.quantity) * float(it.unit_price)
+        disc = gross * (float(it.discount_pct) / 100.0)
+        taxable = gross - disc
+        cart_disc_share = taxable * (float(cart_discount_pct) / 100.0)
+        net_taxable = taxable - cart_disc_share
+        eff_rate = 0.0 if zero_rated else float(it.tax_rate)
+        tax_amt = net_taxable * (eff_rate / 100.0)
+        line_total = round(net_taxable + tax_amt, 2)
+
+        subtotal += gross
+        item_discount_total += disc + cart_disc_share
+        tax_total += tax_amt
+        computed_items.append((it, eff_rate, line_total))
+
+    extra_sum = 0.0
+    for k, v in (extra_charges or {}).items():
+        val = float(v or 0.0)
+        if "deduction" in k.lower() or "retainer" in k.lower():
+            extra_sum -= abs(val)
+        else:
+            extra_sum += val
+
+    tds_pct = float((metadata or {}).get("tds_pct") or 0.0)
+    tds_deduction = (subtotal - item_discount_total) * (tds_pct / 100.0) if tds_pct > 0 else 0.0
+
+    if zero_rated:
+        cgst_total = 0.0
+        sgst_total = 0.0
+        igst_total = 0.0
+        tax_total = 0.0
+    elif supply_type == "export_igst":
+        cgst_total = 0.0
+        sgst_total = 0.0
+        igst_total = round(tax_total, 2)
+    else:
+        is_intrastate = (biz.state_code or "24") == (client.state_code or "24") and (client.state_code != "96")
+        if is_intrastate:
+            cgst_total = round(tax_total / 2.0, 2)
+            sgst_total = round(tax_total / 2.0, 2)
+            igst_total = 0.0
+        else:
+            cgst_total = 0.0
+            sgst_total = 0.0
+            igst_total = round(tax_total, 2)
+
+    grand_total = max(0.0, round(subtotal - item_discount_total + tax_total + extra_sum - tds_deduction, 2))
+    return {
+        "subtotal": round(subtotal, 2),
+        "discount_total": round(item_discount_total, 2),
+        "tax_total": round(tax_total, 2),
+        "cgst_total": cgst_total,
+        "sgst_total": sgst_total,
+        "igst_total": igst_total,
+        "grand_total": grand_total,
+        "computed_items": computed_items,
+    }
+
+
+def _get_credit_maps(db: Session, business_id: int):
+    """Return (credited_by_parent_id, inv_num_by_id) for quick hydration."""
+    rows = (
+        db.query(Invoice.id, Invoice.invoice_number, Invoice.doc_type, Invoice.parent_invoice_id, Invoice.grand_total)
+        .filter(Invoice.business_id == business_id)
+        .all()
+    )
+    num_map = {r.id: r.invoice_number for r in rows}
+    credited_map: Dict[int, float] = {}
+    for r in rows:
+        if r.doc_type == "credit_note" and r.parent_invoice_id:
+            credited_map[r.parent_invoice_id] = round(credited_map.get(r.parent_invoice_id, 0.0) + float(r.grand_total or 0.0), 2)
+    return credited_map, num_map
+
+
+def _to_out(inv: Invoice, credited_map: Optional[Dict[int, float]] = None, num_map: Optional[Dict[int, str]] = None) -> InvoiceOut:
+    out = InvoiceOut.model_validate(inv)
+    if inv.client:
+        out.client_name = inv.client.name
+        out.client_company = inv.client.company_name
+        out.client_email = inv.client.email
+        out.client_phone = inv.client.phone
+    if credited_map is not None:
+        out.credited_amount = credited_map.get(inv.id, 0.0)
+    if num_map is not None and inv.parent_invoice_id:
+        out.parent_invoice_number = num_map.get(inv.parent_invoice_id)
+    return out
+
+
+def _refresh_overdue_statuses(db: Session, business_id: int):
+    today = date.today()
+    credited_map, _ = _get_credit_maps(db, business_id)
+    candidates = (
+        db.query(Invoice)
+        .filter(
+            Invoice.business_id == business_id,
+            Invoice.doc_type == "invoice",
+            Invoice.status.in_(["sent", "partial"]),
+            Invoice.due_date < today,
+        )
+        .all()
+    )
+    changed = False
+    for inv in candidates:
+        credited = credited_map.get(inv.id, 0.0)
+        if inv.amount_paid + credited < inv.grand_total - 0.01:
+            inv.status = "overdue"
+            changed = True
+    if changed:
+        db.commit()
+
+
+@router.get("", response_model=List[InvoiceOut])
+def list_invoices(
+    business_id: int,
+    status_filter: Optional[str] = None,
+    doc_type: Optional[str] = None,
+    q: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _verify_biz(db, business_id, current_user.id)
+    _refresh_overdue_statuses(db, business_id)
+    credited_map, num_map = _get_credit_maps(db, business_id)
+    query = (
+        db.query(Invoice)
+        .options(joinedload(Invoice.client), joinedload(Invoice.items), joinedload(Invoice.payments))
+        .filter(Invoice.business_id == business_id)
+    )
+    if status_filter and status_filter != "all":
+        query = query.filter(Invoice.status == status_filter)
+    if doc_type and doc_type != "all":
+        query = query.filter(Invoice.doc_type == doc_type)
+    invs = query.order_by(Invoice.issue_date.desc(), Invoice.id.desc()).all()
+    if q:
+        ql = q.strip().lower()
+        invs = [
+            i for i in invs
+            if ql in i.invoice_number.lower()
+            or (i.client and (ql in i.client.name.lower() or ql in (i.client.company_name or "").lower()))
+        ]
+    return [_to_out(i, credited_map, num_map) for i in invs]
+
+
+@router.get("/{invoice_id}", response_model=InvoiceOut)
+def get_invoice(
+    business_id: int,
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _verify_biz(db, business_id, current_user.id)
+    credited_map, num_map = _get_credit_maps(db, business_id)
+    inv = (
+        db.query(Invoice)
+        .options(joinedload(Invoice.client), joinedload(Invoice.items), joinedload(Invoice.payments))
+        .filter(Invoice.id == invoice_id, Invoice.business_id == business_id)
+        .first()
+    )
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    return _to_out(inv, credited_map, num_map)
+
+
+@router.post("", response_model=InvoiceOut)
+def create_invoice(
+    business_id: int,
+    payload: InvoiceCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    biz = _verify_biz(db, business_id, current_user.id)
+    client = db.query(Client).filter(Client.id == payload.client_id, Client.business_id == business_id).first()
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found")
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="Invoice must contain at least one line item")
+
+    inv_num = payload.invoice_number or _generate_invoice_number(db, biz, payload.doc_type)
+    due = payload.due_date or (payload.issue_date + timedelta(days=biz.default_payment_terms))
+    supply_type = payload.supply_type or "domestic"
+    currency = (payload.currency or client.default_currency or biz.currency or "INR").upper()
+    exchange_rate = float(payload.exchange_rate or 1.0)
+    if currency == (biz.currency or "INR").upper():
+        exchange_rate = 1.0
+    elif exchange_rate <= 0:
+        exchange_rate = float(SUPPORTED_CURRENCIES.get(currency, {}).get("default_rate", 1.0))
+
+    calc = _compute_totals(
+        biz, client, payload.items, payload.cart_discount_pct, payload.extra_charges, payload.metadata, supply_type=supply_type
+    )
+
+    status_val = payload.status
+    if payload.doc_type == "invoice" and status_val == "sent" and due < date.today():
+        status_val = "overdue"
+
+    inv = Invoice(
+        business_id=business_id,
+        client_id=client.id,
+        invoice_number=inv_num,
+        doc_type=payload.doc_type,
+        status=status_val,
+        supply_type=supply_type,
+        issue_date=payload.issue_date,
+        due_date=due,
+        subtotal=calc["subtotal"],
+        discount_total=calc["discount_total"],
+        tax_total=calc["tax_total"],
+        cgst_total=calc["cgst_total"],
+        sgst_total=calc["sgst_total"],
+        igst_total=calc["igst_total"],
+        extra_charges_json=json.dumps(payload.extra_charges or {}),
+        grand_total=calc["grand_total"],
+        amount_paid=0.0,
+        currency=currency,
+        exchange_rate=exchange_rate,
+        notes=payload.notes,
+        terms=payload.terms or get_business_config(biz.business_type).get("default_terms", ""),
+        metadata_json=json.dumps(payload.metadata or {}),
+    )
+    db.add(inv)
+    db.flush()
+
+    cfg = get_business_config(biz.business_type)
+    deduct_stock = cfg.get("auto_deduct_stock", False) and payload.doc_type == "invoice" and status_val != "draft"
+
+    for it_in, eff_rate, line_total in calc["computed_items"]:
+        cost_snap = it_in.unit_cost_snapshot
+        if it_in.catalog_item_id:
+            cat_item = db.query(CatalogItem).filter(CatalogItem.id == it_in.catalog_item_id).first()
+            if cat_item:
+                if cost_snap is None:
+                    cost_snap = cat_item.unit_cost_cogs
+                if deduct_stock and cat_item.item_type in ("product", "part"):
+                    cat_item.stock_qty = max(0.0, cat_item.stock_qty - float(it_in.quantity))
+        if cost_snap is None:
+            cost_snap = round(float(it_in.unit_price) * 0.6, 2)
+
+        db.add(InvoiceItem(
+            invoice_id=inv.id,
+            catalog_item_id=it_in.catalog_item_id,
+            item_name=it_in.item_name,
+            description=it_in.description,
+            hsn_sac_code=it_in.hsn_sac_code,
+            item_category=it_in.item_category,
+            quantity=it_in.quantity,
+            unit_label=it_in.unit_label,
+            unit_price=it_in.unit_price,
+            unit_cost_snapshot=cost_snap,
+            discount_pct=it_in.discount_pct,
+            tax_rate=eff_rate,
+            line_total=line_total,
+            custom_fields_json=json.dumps(it_in.custom_fields_json or {}),
+        ))
+
+    db.add(AuditLog(
+        business_id=business_id,
+        user_id=current_user.id,
+        action="CREATE_INVOICE",
+        entity_type=payload.doc_type,
+        entity_id=inv.id,
+        details_json=json.dumps({
+            "invoice_number": inv.invoice_number,
+            "grand_total": inv.grand_total,
+            "currency": inv.currency,
+            "supply_type": inv.supply_type,
+        }),
+    ))
+    db.commit()
+    db.refresh(inv)
+    return _to_out(inv)
+
+
+@router.post("/{invoice_id}/credit-note", response_model=InvoiceOut)
+def issue_credit_note(
+    business_id: int,
+    invoice_id: int,
+    payload: CreditNoteCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Issue a GST-compliant Credit Note linked to an existing Tax Invoice."""
+    biz = _verify_biz(db, business_id, current_user.id)
+    parent = (
+        db.query(Invoice)
+        .options(joinedload(Invoice.client), joinedload(Invoice.items))
+        .filter(Invoice.id == invoice_id, Invoice.business_id == business_id)
+        .first()
+    )
+    if not parent:
+        raise HTTPException(status_code=404, detail="Original invoice not found")
+    if parent.doc_type != "invoice":
+        raise HTTPException(status_code=400, detail="Credit notes can only be issued against Tax Invoices")
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="Credit note must include at least one line item")
+
+    credited_map, num_map = _get_credit_maps(db, business_id)
+    already_credited = credited_map.get(parent.id, 0.0)
+
+    calc = _compute_totals(
+        biz, parent.client, payload.items, 0.0, {}, {}, supply_type=parent.supply_type or "domestic"
+    )
+    if already_credited + calc["grand_total"] > parent.grand_total + 0.5:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Credit note amount exceeds remaining creditable invoice value ({parent.grand_total - already_credited:,.2f}).",
+        )
+
+    cn_num = _generate_invoice_number(db, biz, "credit_note")
+    cn = Invoice(
+        business_id=business_id,
+        client_id=parent.client_id,
+        invoice_number=cn_num,
+        doc_type="credit_note",
+        status="credited",
+        supply_type=parent.supply_type or "domestic",
+        issue_date=payload.issue_date,
+        due_date=payload.issue_date,
+        subtotal=calc["subtotal"],
+        discount_total=calc["discount_total"],
+        tax_total=calc["tax_total"],
+        cgst_total=calc["cgst_total"],
+        sgst_total=calc["sgst_total"],
+        igst_total=calc["igst_total"],
+        extra_charges_json="{}",
+        grand_total=calc["grand_total"],
+        amount_paid=0.0,
+        currency=parent.currency,
+        exchange_rate=parent.exchange_rate or 1.0,
+        parent_invoice_id=parent.id,
+        credit_reason=payload.credit_reason,
+        notes=payload.notes or f"Credit Note issued against {parent.invoice_number} ({payload.credit_reason}).",
+        terms="",
+        metadata_json=json.dumps({"parent_invoice_number": parent.invoice_number}),
+    )
+    db.add(cn)
+    db.flush()
+
+    cfg = get_business_config(biz.business_type)
+    should_restore = payload.restore_stock and cfg.get("auto_deduct_stock", False)
+    for it_in, eff_rate, line_total in calc["computed_items"]:
+        cost_snap = it_in.unit_cost_snapshot
+        if it_in.catalog_item_id:
+            cat_item = db.query(CatalogItem).filter(CatalogItem.id == it_in.catalog_item_id).first()
+            if cat_item:
+                if cost_snap is None:
+                    cost_snap = cat_item.unit_cost_cogs
+                if should_restore and cat_item.item_type in ("product", "part"):
+                    cat_item.stock_qty = round(cat_item.stock_qty + float(it_in.quantity), 2)
+        if cost_snap is None:
+            cost_snap = round(float(it_in.unit_price) * 0.6, 2)
+        db.add(InvoiceItem(
+            invoice_id=cn.id,
+            catalog_item_id=it_in.catalog_item_id,
+            item_name=it_in.item_name,
+            description=it_in.description,
+            hsn_sac_code=it_in.hsn_sac_code,
+            item_category=it_in.item_category,
+            quantity=it_in.quantity,
+            unit_label=it_in.unit_label,
+            unit_price=it_in.unit_price,
+            unit_cost_snapshot=cost_snap,
+            discount_pct=it_in.discount_pct,
+            tax_rate=eff_rate,
+            line_total=line_total,
+            custom_fields_json="{}",
+        ))
+
+    # Update parent invoice status if fully settled by payment + credits
+    new_credited = already_credited + calc["grand_total"]
+    if parent.amount_paid + new_credited >= parent.grand_total - 0.01:
+        parent.status = "credited" if parent.amount_paid <= 0.01 else "paid"
+
+    db.add(AuditLog(
+        business_id=business_id,
+        user_id=current_user.id,
+        action="CREATE_CREDIT_NOTE",
+        entity_type="credit_note",
+        entity_id=cn.id,
+        details_json=json.dumps({
+            "credit_note_number": cn.invoice_number,
+            "parent_invoice_number": parent.invoice_number,
+            "amount": cn.grand_total,
+            "reason": payload.credit_reason,
+        }),
+    ))
+    db.commit()
+    db.refresh(cn)
+    credited_map, num_map = _get_credit_maps(db, business_id)
+    return _to_out(cn, credited_map, num_map)
+
+
+@router.get("/{invoice_id}/followup")
+def get_invoice_followup_playbook(
+    business_id: int,
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Generate escalating zero-API WhatsApp & Email payment reminder templates."""
+    biz = _verify_biz(db, business_id, current_user.id)
+    inv = (
+        db.query(Invoice)
+        .options(joinedload(Invoice.client))
+        .filter(Invoice.id == invoice_id, Invoice.business_id == business_id)
+        .first()
+    )
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+
+    credited_map, _ = _get_credit_maps(db, business_id)
+    credited = credited_map.get(inv.id, 0.0)
+    balance = max(0.0, round(inv.grand_total - inv.amount_paid - credited, 2))
+    days_overdue = (date.today() - inv.due_date).days
+    curr = (inv.currency or biz.currency or "INR").upper()
+    sym = SUPPORTED_CURRENCIES.get(curr, {}).get("symbol", f"{curr} ")
+    bal_str = f"{sym}{balance:,.2f}"
+    client_name = inv.client.name if inv.client else "Valued Client"
+    client_phone = re.sub(r"[^0-9]", "", (inv.client.phone or "") if inv.client else "")
+    if len(client_phone) == 10:
+        client_phone = "91" + client_phone
+    client_email = (inv.client.email or "") if inv.client else ""
+
+    pay_hint = ""
+    if curr == "INR" and validate_upi_id(biz.upi_id or ""):
+        pay_hint = f"\nQuick UPI ID: {biz.upi_id} (Ref: {inv.invoice_number})"
+    elif (biz.bank_details or "").strip():
+        pay_hint = f"\nPayment Details: {biz.bank_details.strip()}"
+
+    if days_overdue <= 0:
+        recommended = "due_today"
+    elif days_overdue <= 5:
+        recommended = "gentle_3d"
+    elif days_overdue <= 12:
+        recommended = "firm_7d"
+    elif days_overdue <= 25:
+        recommended = "urgent_14d"
+    else:
+        recommended = "final_30d"
+
+    stages = [
+        {
+            "key": "due_today",
+            "label": "Due / Upcoming",
+            "tone": "Friendly",
+            "subject": f"Reminder: Invoice {inv.invoice_number} ({bal_str}) due on {inv.due_date}",
+            "message": (
+                f"Hi {client_name},\n\n"
+                f"Hope you're doing well! This is a quick reminder that Invoice {inv.invoice_number} "
+                f"for {bal_str} from {biz.name} is due on {inv.due_date}.{pay_hint}\n\n"
+                f"Please let us know if you need another copy of the invoice. Thank you!\n— {biz.name}"
+            ),
+        },
+        {
+            "key": "gentle_3d",
+            "label": "+3 Days Gentle",
+            "tone": "Polite",
+            "subject": f"Gentle Follow-up: Invoice {inv.invoice_number} ({bal_str})",
+            "message": (
+                f"Hi {client_name},\n\n"
+                f"Following up on Invoice {inv.invoice_number} ({bal_str}), which was due on {inv.due_date} "
+                f"({max(1, days_overdue)} day(s) ago). In case it slipped past your inbox, we'd appreciate it if you could process it soon.{pay_hint}\n\n"
+                f"If you've already sent payment, kindly share the UTR/reference number. Thanks!\n— {biz.name}"
+            ),
+        },
+        {
+            "key": "firm_7d",
+            "label": "+7 Days Firm",
+            "tone": "Professional",
+            "subject": f"Overdue Payment Notice: Invoice {inv.invoice_number} ({bal_str})",
+            "message": (
+                f"Dear {client_name},\n\n"
+                f"Our records show that Invoice {inv.invoice_number} for {bal_str} is now {max(7, days_overdue)} days past due "
+                f"(Due Date: {inv.due_date}). Could you please confirm the expected payment date today?{pay_hint}\n\n"
+                f"Regards,\n{biz.name}"
+            ),
+        },
+        {
+            "key": "urgent_14d",
+            "label": "+14 Days Urgent",
+            "tone": "Urgent",
+            "subject": f"Urgent: Overdue Balance {bal_str} on Invoice {inv.invoice_number}",
+            "message": (
+                f"Dear {client_name},\n\n"
+                f"Invoice {inv.invoice_number} ({bal_str}) is now {max(14, days_overdue)} days overdue. "
+                f"We request immediate settlement to avoid any pause in ongoing orders/services.{pay_hint}\n\n"
+                f"Please reply with the payment confirmation at the earliest.\n— {biz.name}"
+            ),
+        },
+        {
+            "key": "final_30d",
+            "label": "+30 Days Final",
+            "tone": "Final Notice",
+            "subject": f"Final Payment Notice: Invoice {inv.invoice_number} ({bal_str})",
+            "message": (
+                f"Dear {client_name},\n\n"
+                f"This is a final reminder regarding Invoice {inv.invoice_number} for {bal_str}, "
+                f"which remains unpaid {max(30, days_overdue)} days after its due date ({inv.due_date}). "
+                f"Kindly clear the balance within 48 hours or contact us to arrange a settlement plan.{pay_hint}\n\n"
+                f"Sincerely,\n{biz.name}"
+            ),
+        },
+    ]
+
+    for s in stages:
+        s["whatsapp_url"] = (
+            f"https://wa.me/{client_phone}?text={quote(s['message'])}"
+            if client_phone
+            else f"https://wa.me/?text={quote(s['message'])}"
+        )
+        s["mailto_url"] = f"mailto:{quote(client_email)}?subject={quote(s['subject'])}&body={quote(s['message'])}"
+
+    return {
+        "invoice_id": inv.id,
+        "invoice_number": inv.invoice_number,
+        "client_name": client_name,
+        "client_phone": inv.client.phone if inv.client else "",
+        "client_email": client_email,
+        "balance_due": balance,
+        "currency": curr,
+        "days_overdue": days_overdue,
+        "recommended_stage": recommended,
+        "stages": stages,
+    }
+
+
+@router.put("/{invoice_id}", response_model=InvoiceOut)
+def update_invoice(
+    business_id: int,
+    invoice_id: int,
+    payload: InvoiceUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    biz = _verify_biz(db, business_id, current_user.id)
+    inv = (
+        db.query(Invoice)
+        .options(joinedload(Invoice.client), joinedload(Invoice.items), joinedload(Invoice.payments))
+        .filter(Invoice.id == invoice_id, Invoice.business_id == business_id)
+        .first()
+    )
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+
+    if payload.status is not None:
+        inv.status = payload.status
+    if payload.doc_type is not None:
+        inv.doc_type = payload.doc_type
+    if payload.supply_type is not None:
+        inv.supply_type = payload.supply_type
+    if payload.currency is not None:
+        inv.currency = payload.currency.upper()
+    if payload.exchange_rate is not None and payload.exchange_rate > 0:
+        inv.exchange_rate = payload.exchange_rate
+    if payload.issue_date is not None:
+        inv.issue_date = payload.issue_date
+    if payload.due_date is not None:
+        inv.due_date = payload.due_date
+    if payload.notes is not None:
+        inv.notes = payload.notes
+    if payload.terms is not None:
+        inv.terms = payload.terms
+    if payload.metadata is not None:
+        inv.metadata_json = json.dumps(payload.metadata)
+    if payload.extra_charges is not None:
+        inv.extra_charges_json = json.dumps(payload.extra_charges)
+
+    if payload.items is not None:
+        client = inv.client
+        if payload.client_id and payload.client_id != inv.client_id:
+            client = db.query(Client).filter(Client.id == payload.client_id, Client.business_id == business_id).first()
+            if not client:
+                raise HTTPException(status_code=404, detail="Client not found")
+            inv.client_id = client.id
+        calc = _compute_totals(
+            biz,
+            client,
+            payload.items,
+            payload.cart_discount_pct or 0.0,
+            json.loads(inv.extra_charges_json or "{}"),
+            json.loads(inv.metadata_json or "{}"),
+            supply_type=inv.supply_type or "domestic",
+        )
+        inv.subtotal = calc["subtotal"]
+        inv.discount_total = calc["discount_total"]
+        inv.tax_total = calc["tax_total"]
+        inv.cgst_total = calc["cgst_total"]
+        inv.sgst_total = calc["sgst_total"]
+        inv.igst_total = calc["igst_total"]
+        inv.grand_total = calc["grand_total"]
+
+        db.query(InvoiceItem).filter(InvoiceItem.invoice_id == inv.id).delete()
+        for it_in, eff_rate, line_total in calc["computed_items"]:
+            cost_snap = it_in.unit_cost_snapshot if it_in.unit_cost_snapshot is not None else round(it_in.unit_price * 0.6, 2)
+            db.add(InvoiceItem(
+                invoice_id=inv.id,
+                catalog_item_id=it_in.catalog_item_id,
+                item_name=it_in.item_name,
+                description=it_in.description,
+                hsn_sac_code=it_in.hsn_sac_code,
+                item_category=it_in.item_category,
+                quantity=it_in.quantity,
+                unit_label=it_in.unit_label,
+                unit_price=it_in.unit_price,
+                unit_cost_snapshot=cost_snap,
+                discount_pct=it_in.discount_pct,
+                tax_rate=eff_rate,
+                line_total=line_total,
+                custom_fields_json=json.dumps(it_in.custom_fields_json or {}),
+            ))
+
+    db.commit()
+    db.refresh(inv)
+    credited_map, num_map = _get_credit_maps(db, business_id)
+    return _to_out(inv, credited_map, num_map)
+
+
+@router.post("/{invoice_id}/convert", response_model=InvoiceOut)
+def convert_quote_to_invoice(
+    business_id: int,
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """1-Click Convert Quote/Proforma -> Tax Invoice with automatic stock deduction."""
+    biz = _verify_biz(db, business_id, current_user.id)
+    inv = (
+        db.query(Invoice)
+        .options(joinedload(Invoice.client), joinedload(Invoice.items), joinedload(Invoice.payments))
+        .filter(Invoice.id == invoice_id, Invoice.business_id == business_id)
+        .first()
+    )
+    if not inv:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if inv.doc_type in ("invoice", "credit_note"):
+        return _to_out(inv)
+
+    orig_quote_date = inv.issue_date.isoformat()
+    meta = {}
+    try:
+        meta = json.loads(inv.metadata_json or "{}")
+    except Exception:
+        meta = {}
+    meta["converted_from_quote_date"] = orig_quote_date
+    meta["converted_on"] = date.today().isoformat()
+
+    inv.doc_type = "invoice"
+    inv.invoice_number = _generate_invoice_number(db, biz, "invoice")
+    inv.status = "sent"
+    inv.issue_date = date.today()
+    inv.due_date = date.today() + timedelta(days=biz.default_payment_terms)
+    inv.metadata_json = json.dumps(meta)
+
+    cfg = get_business_config(biz.business_type)
+    if cfg.get("auto_deduct_stock", False):
+        for it in inv.items:
+            if it.catalog_item_id:
+                cat = db.query(CatalogItem).filter(CatalogItem.id == it.catalog_item_id).first()
+                if cat and cat.item_type in ("product", "part"):
+                    cat.stock_qty = max(0.0, cat.stock_qty - it.quantity)
+
+    db.add(AuditLog(
+        business_id=business_id,
+        user_id=current_user.id,
+        action="CONVERT_TO_INVOICE",
+        entity_type="invoice",
+        entity_id=inv.id,
+        details_json=json.dumps({"new_invoice_number": inv.invoice_number}),
+    ))
+    db.commit()
+    db.refresh(inv)
+    return _to_out(inv)
+
+
+@router.post("/{invoice_id}/payments", response_model=PaymentOut)
+def record_payment(
+    business_id: int,
+    invoice_id: int,
+    payload: PaymentCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _verify_biz(db, business_id, current_user.id)
+    inv = db.query(Invoice).filter(Invoice.id == invoice_id, Invoice.business_id == business_id).first()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if inv.doc_type == "credit_note":
+        raise HTTPException(status_code=400, detail="Cannot record payment against a Credit Note")
+    if payload.amount <= 0:
+        raise HTTPException(status_code=400, detail="Payment amount must be positive")
+
+    credited_map, _ = _get_credit_maps(db, business_id)
+    credited = credited_map.get(inv.id, 0.0)
+    net_due = max(0.0, round(inv.grand_total - credited, 2))
+
+    pay = Payment(
+        invoice_id=inv.id,
+        business_id=business_id,
+        amount=round(payload.amount, 2),
+        payment_date=payload.payment_date,
+        payment_method=payload.payment_method,
+        reference_number=payload.reference_number,
+        notes=payload.notes,
+    )
+    db.add(pay)
+    inv.amount_paid = round(inv.amount_paid + pay.amount, 2)
+    if inv.amount_paid >= net_due - 0.01:
+        inv.status = "paid"
+        inv.amount_paid = net_due
+    else:
+        inv.status = "partial"
+
+    db.add(AuditLog(
+        business_id=business_id,
+        user_id=current_user.id,
+        action="RECORD_PAYMENT",
+        entity_type="payment",
+        entity_id=inv.id,
+        details_json=json.dumps({"invoice_number": inv.invoice_number, "amount": pay.amount, "method": pay.payment_method}),
+    ))
+    db.commit()
+    db.refresh(pay)
+    return pay
+
+
+@router.get("/{invoice_id}/pdf")
+def download_invoice_pdf(
+    business_id: int,
+    invoice_id: int,
+    theme: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    biz = _verify_biz(db, business_id, current_user.id)
+    inv = (
+        db.query(Invoice)
+        .options(joinedload(Invoice.client), joinedload(Invoice.items))
+        .filter(Invoice.id == invoice_id, Invoice.business_id == business_id)
+        .first()
+    )
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    credited_map, num_map = _get_credit_maps(db, business_id)
+    pdf_bytes = generate_invoice_pdf(
+        inv,
+        biz,
+        inv.client,
+        theme=theme,
+        credited_amount=credited_map.get(inv.id, 0.0),
+        parent_invoice_number=num_map.get(inv.parent_invoice_id) if inv.parent_invoice_id else None,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename={inv.invoice_number}.pdf"},
+    )
+
+
+@router.get("/{invoice_id}/qr")
+def get_invoice_qr(
+    business_id: int,
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    biz = _verify_biz(db, business_id, current_user.id)
+    inv = db.query(Invoice).filter(Invoice.id == invoice_id, Invoice.business_id == business_id).first()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    credited_map, _ = _get_credit_maps(db, business_id)
+    qr_bytes = generate_payment_qr_bytes(biz, inv, credited_amount=credited_map.get(inv.id, 0.0))
+    if not qr_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="UPI QR is only available for INR invoices when a valid UPI ID is configured in Workspace Settings.",
+        )
+    return Response(content=qr_bytes, media_type="image/png")
+
+
+@router.delete("/{invoice_id}")
+def delete_invoice(
+    business_id: int,
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _verify_biz(db, business_id, current_user.id)
+    inv = db.query(Invoice).filter(Invoice.id == invoice_id, Invoice.business_id == business_id).first()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    linked_cn = db.query(Invoice).filter(Invoice.parent_invoice_id == inv.id).first()
+    if linked_cn:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot delete invoice {inv.invoice_number} because Credit Note {linked_cn.invoice_number} references it. Delete the Credit Note first.",
+        )
+    db.delete(inv)
+    db.commit()
+    return {"status": "deleted"}
