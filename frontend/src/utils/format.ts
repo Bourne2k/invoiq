@@ -1,0 +1,77 @@
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  INR: '₹',
+  USD: '$',
+  EUR: '€',
+  GBP: '£',
+  AED: 'AED ',
+  SGD: 'S$',
+  AUD: 'A$',
+  CAD: 'C$',
+};
+
+export function currencySymbol(currency: string = 'INR'): string {
+  const curr = (currency || 'INR').toUpperCase();
+  return CURRENCY_SYMBOLS[curr] || `${curr} `;
+}
+
+export function formatINR(amount: number, currency: string = 'INR'): string {
+  const val = Number(amount || 0);
+  const curr = (currency || 'INR').toUpperCase();
+  if (curr === 'INR') {
+    return '₹' + val.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+  }
+  const sym = currencySymbol(curr);
+  return `${sym}${val.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+}
+
+export function formatWholeCurrency(amount: number, currency: string = 'INR'): string {
+  const val = Math.round(Number(amount || 0));
+  const curr = (currency || 'INR').toUpperCase();
+  if (curr === 'INR') {
+    return '₹' + val.toLocaleString('en-IN', { maximumFractionDigits: 0 });
+  }
+  return `${currencySymbol(curr)}${val.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+}
+
+/**
+ * Compact chart axis currency formatter.
+ * Uses Indian notation (K / L / Cr) for INR and standard (K / M) for other currencies.
+ */
+export function formatCompactCurrency(amount: number, currency: string = 'INR'): string {
+  const raw = Number(amount || 0);
+  const sign = raw < 0 ? '-' : '';
+  const abs = Math.abs(raw);
+  const curr = (currency || 'INR').toUpperCase();
+  const sym = currencySymbol(curr);
+
+  if (abs === 0) return `${sym}0`;
+
+  if (curr === 'INR') {
+    if (abs >= 1e7) return `${sign}${sym}${(abs / 1e7).toFixed(abs >= 1e8 ? 1 : 2).replace(/\.?0+$/, '')}Cr`;
+    if (abs >= 1e5) return `${sign}${sym}${(abs / 1e5).toFixed(abs >= 1e6 ? 1 : 1).replace(/\.0$/, '')}L`;
+    if (abs >= 1e3) return `${sign}${sym}${(abs / 1e3).toFixed(0)}K`;
+    return `${sign}${sym}${Math.round(abs)}`;
+  }
+
+  if (abs >= 1e6) return `${sign}${sym}${(abs / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+  if (abs >= 1e3) return `${sign}${sym}${(abs / 1e3).toFixed(abs >= 1e4 ? 0 : 1).replace(/\.0$/, '')}K`;
+  return `${sign}${sym}${Math.round(abs)}`;
+}
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** Format "2026-12" -> "Dec '26" */
+export function formatMonthLabel(isoYm: string): string {
+  if (!isoYm || typeof isoYm !== 'string') return '';
+  const parts = isoYm.split('-');
+  if (parts.length < 2) return isoYm;
+  const yr = parts[0].slice(-2);
+  const moIdx = parseInt(parts[1], 10) - 1;
+  if (moIdx < 0 || moIdx > 11) return isoYm;
+  return `${SHORT_MONTHS[moIdx]} '${yr}`;
+}
+
+export function formatShortLabel(text: string, maxLen: number = 14): string {
+  if (!text) return '';
+  return text.length > maxLen ? text.slice(0, maxLen - 1).trimEnd() + '…' : text;
+}

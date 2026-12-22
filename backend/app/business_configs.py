@@ -43,6 +43,13 @@ def validate_upi_id(upi_id: str) -> bool:
     return bool(UPI_VPA_REGEX.match(upi_id.strip()))
 
 
+def sanitize_csv_cell(value: Any) -> Any:
+    """Prevent CSV formula injection in spreadsheet apps without altering numeric values."""
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 BUSINESS_CONFIGS: Dict[str, Dict[str, Any]] = {
     "retail_ecommerce": {
         "key": "retail_ecommerce",

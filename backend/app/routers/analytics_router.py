@@ -4,9 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from ..analytics.cache import bump_business_cache
 from ..analytics.engine import (
     compute_anomalies_and_insights,
     compute_cashflow_aging_and_reliability,
+    compute_dashboard_bundle,
     compute_kpis,
     compute_pareto_and_concentration,
     compute_profitability_and_discount_leakage,
@@ -47,6 +49,18 @@ def _verify_biz(db: Session, business_id: int, user_id: int):
     return biz
 
 
+@router.get("/dashboard-bundle")
+def analytics_dashboard_bundle(
+    business_id: int,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _verify_biz(db, business_id, current_user.id)
+    return compute_dashboard_bundle(db, business_id, start_date, end_date)
+
+
 @router.get("/overview")
 def analytics_overview(
     business_id: int,
@@ -78,6 +92,7 @@ def analytics_update_goals(
 ):
     biz = _verify_biz(db, business_id, current_user.id)
     saved = save_business_goals(db, biz, payload.model_dump(exclude_unset=True))
+    bump_business_cache(business_id)
     return {"status": "updated", "goals": saved}
 
 

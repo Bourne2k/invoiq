@@ -5,6 +5,7 @@ from typing import Dict, List, Optional
 from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session, joinedload
+from ..analytics.cache import bump_business_cache
 from ..auth import get_current_user
 from ..business_configs import SUPPORTED_CURRENCIES, get_business_config, validate_upi_id
 from ..database import get_db
@@ -124,6 +125,17 @@ def _get_credit_maps(db: Session, business_id: int):
     return credited_map, num_map
 
 
+def _effective_status(inv: Invoice, credited: float) -> str:
+    if (
+        inv.doc_type == "invoice"
+        and inv.status in ("sent", "partial")
+        and inv.due_date < date.today()
+        and (inv.amount_paid + credited) < (inv.grand_total - 0.01)
+    ):
+        return "overdue"
+    return inv.status
+
+
 def _to_out(inv: Invoice, credited_map: Optional[Dict[int, float]] = None, num_map: Optional[Dict[int, str]] = None) -> InvoiceOut:
     out = InvoiceOut.model_validate(inv)
     if inv.client:
@@ -131,65 +143,76 @@ def _to_out(inv: Invoice, credited_map: Optional[Dict[int, float]] = None, num_m
         out.client_company = inv.client.company_name
         out.client_email = inv.client.email
         out.client_phone = inv.client.phone
+    credited = credited_map.get(inv.id, 0.0) if credited_map is not None else 0.0
     if credited_map is not None:
-        out.credited_amount = credited_map.get(inv.id, 0.0)
+        out.credited_amount = credited
     if num_map is not None and inv.parent_invoice_id:
         out.parent_invoice_number = num_map.get(inv.parent_invoice_id)
+    out.status = _effective_status(inv, credited)
     return out
-
-
-def _refresh_overdue_statuses(db: Session, business_id: int):
-    today = date.today()
-    credited_map, _ = _get_credit_maps(db, business_id)
-    candidates = (
-        db.query(Invoice)
-        .filter(
-            Invoice.business_id == business_id,
-            Invoice.doc_type == "invoice",
-            Invoice.status.in_(["sent", "partial"]),
-            Invoice.due_date < today,
-        )
-        .all()
-    )
-    changed = False
-    for inv in candidates:
-        credited = credited_map.get(inv.id, 0.0)
-        if inv.amount_paid + credited < inv.grand_total - 0.01:
-            inv.status = "overdue"
-            changed = True
-    if changed:
-        db.commit()
 
 
 @router.get("", response_model=List[InvoiceOut])
 def list_invoices(
     business_id: int,
+    response: Response,
     status_filter: Optional[str] = None,
     doc_type: Optional[str] = None,
     q: Optional[str] = None,
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     _verify_biz(db, business_id, current_user.id)
-    _refresh_overdue_statuses(db, business_id)
     credited_map, num_map = _get_credit_maps(db, business_id)
     query = (
         db.query(Invoice)
         .options(joinedload(Invoice.client), joinedload(Invoice.items), joinedload(Invoice.payments))
         .filter(Invoice.business_id == business_id)
     )
-    if status_filter and status_filter != "all":
-        query = query.filter(Invoice.status == status_filter)
     if doc_type and doc_type != "all":
         query = query.filter(Invoice.doc_type == doc_type)
-    invs = query.order_by(Invoice.issue_date.desc(), Invoice.id.desc()).all()
-    if q:
-        ql = q.strip().lower()
-        invs = [
-            i for i in invs
-            if ql in i.invoice_number.lower()
-            or (i.client and (ql in i.client.name.lower() or ql in (i.client.company_name or "").lower()))
-        ]
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        query = query.join(Client, Invoice.client_id == Client.id).filter(
+            (Invoice.invoice_number.ilike(like))
+            | (Client.name.ilike(like))
+            | (Client.company_name.ilike(like))
+        )
+
+    today = date.today()
+    if status_filter and status_filter != "all":
+        if status_filter == "overdue":
+            query = query.filter(
+                Invoice.doc_type == "invoice",
+                Invoice.due_date < today,
+                Invoice.status.in_(["sent", "partial", "overdue"]),
+            )
+        elif status_filter in ("sent", "partial"):
+            query = query.filter(Invoice.status == status_filter, Invoice.due_date >= today)
+        else:
+            query = query.filter(Invoice.status == status_filter)
+
+    if status_filter == "overdue":
+        all_rows = query.order_by(Invoice.issue_date.desc(), Invoice.id.desc()).all()
+        filtered = [i for i in all_rows if _effective_status(i, credited_map.get(i.id, 0.0)) == "overdue"]
+        total = len(filtered)
+        response.headers["X-Total-Count"] = str(total)
+        if page is not None and page_size is not None:
+            p = max(1, page)
+            ps = max(1, min(200, page_size))
+            filtered = filtered[(p - 1) * ps : p * ps]
+        return [_to_out(i, credited_map, num_map) for i in filtered]
+
+    total = query.count()
+    response.headers["X-Total-Count"] = str(total)
+    query = query.order_by(Invoice.issue_date.desc(), Invoice.id.desc())
+    if page is not None and page_size is not None:
+        p = max(1, page)
+        ps = max(1, min(200, page_size))
+        query = query.offset((p - 1) * ps).limit(ps)
+    invs = query.all()
     return [_to_out(i, credited_map, num_map) for i in invs]
 
 
@@ -319,6 +342,7 @@ def create_invoice(
     ))
     db.commit()
     db.refresh(inv)
+    bump_business_cache(business_id)
     return _to_out(inv)
 
 
@@ -437,6 +461,7 @@ def issue_credit_note(
     ))
     db.commit()
     db.refresh(cn)
+    bump_business_cache(business_id)
     credited_map, num_map = _get_credit_maps(db, business_id)
     return _to_out(cn, credited_map, num_map)
 
@@ -662,6 +687,7 @@ def update_invoice(
 
     db.commit()
     db.refresh(inv)
+    bump_business_cache(business_id)
     credited_map, num_map = _get_credit_maps(db, business_id)
     return _to_out(inv, credited_map, num_map)
 
@@ -720,6 +746,7 @@ def convert_quote_to_invoice(
     ))
     db.commit()
     db.refresh(inv)
+    bump_business_cache(business_id)
     return _to_out(inv)
 
 
@@ -771,6 +798,7 @@ def record_payment(
     ))
     db.commit()
     db.refresh(pay)
+    bump_business_cache(business_id)
     return pay
 
 
@@ -847,4 +875,5 @@ def delete_invoice(
         )
     db.delete(inv)
     db.commit()
+    bump_business_cache(business_id)
     return {"status": "deleted"}

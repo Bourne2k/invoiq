@@ -1,5 +1,6 @@
+import logging
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 import bcrypt
 import jwt
@@ -9,7 +10,14 @@ from sqlalchemy.orm import Session
 from .database import get_db
 from .models import User
 
-SECRET_KEY = os.environ.get("INVOIQ_JWT_SECRET") or os.environ.get("INVOIQ_SECRET_KEY") or "invoiq-ldrp-capstone-2026-super-secret-key"
+logger = logging.getLogger("invoiq.auth")
+
+_ENV_SECRET = os.environ.get("INVOIQ_JWT_SECRET") or os.environ.get("INVOIQ_SECRET_KEY")
+if not _ENV_SECRET:
+    logger.warning(
+        "INVOIQ_JWT_SECRET is not set; using development fallback key. Set INVOIQ_JWT_SECRET in production."
+    )
+SECRET_KEY = _ENV_SECRET or "invoiq-ldrp-capstone-2026-dev-only-key"
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_HOURS = 72
 
@@ -28,11 +36,12 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 def create_access_token(user_id: int, email: str) -> str:
+    now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
         "email": email,
-        "exp": datetime.utcnow() + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS),
-        "iat": datetime.utcnow(),
+        "exp": now + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS),
+        "iat": now,
     }
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 

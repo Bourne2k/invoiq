@@ -1,10 +1,14 @@
+import logging
 import os
 from pathlib import Path
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from .database import Base, SessionLocal, engine, ensure_schema_upgrades
+
+logger = logging.getLogger("invoiq.main")
 from .models import User
 from .routers import (
     analytics_router,
@@ -34,7 +38,7 @@ def _auto_seed_if_empty():
             from seed_data import seed_database
             seed_database(force_reset=False)
     except Exception:
-        pass
+        logger.exception("Auto-seed failed during startup")
     finally:
         db.close()
 
@@ -52,13 +56,34 @@ app = FastAPI(
     version="2.1.0",
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
+_raw_cors = os.getenv("INVOIQ_CORS_ORIGINS", "")
+if _raw_cors.strip():
+    _cors_origins = [o.strip() for o in _raw_cors.split(",") if o.strip()]
+else:
+    _cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000", "http://127.0.0.1:8000"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Total-Count"],
 )
+
+
+@app.middleware("http")
+async def add_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith("/assets/") and response.status_code == 200:
+        # Vite bundles in /assets/ are content-hashed and safe to cache aggressively
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    elif path.startswith("/icons/") and response.status_code == 200:
+        response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
 
 app.include_router(auth_router.router)
 app.include_router(business_router.router)
@@ -67,17 +92,6 @@ app.include_router(catalog_router.router)
 app.include_router(invoices_router.router)
 app.include_router(recurring_router.router)
 app.include_router(analytics_router.router)
-
-
-@app.get("/api/health", tags=["System"])
-def health_check():
-    frontend_dist = _find_frontend_dist()
-    return {
-        "status": "healthy",
-        "service": "InvoIQ Unified Server",
-        "version": "2.1.0",
-        "unified_spa": bool(frontend_dist),
-    }
 
 
 def _find_frontend_dist() -> Path | None:
@@ -96,6 +110,16 @@ def _find_frontend_dist() -> Path | None:
 
 
 FRONTEND_DIST = _find_frontend_dist()
+
+
+@app.get("/api/health", tags=["System"])
+def health_check():
+    return {
+        "status": "healthy",
+        "service": "InvoIQ Unified Server",
+        "version": "2.1.0",
+        "unified_spa": FRONTEND_DIST is not None,
+    }
 
 if FRONTEND_DIST is not None:
     assets_dir = FRONTEND_DIST / "assets"

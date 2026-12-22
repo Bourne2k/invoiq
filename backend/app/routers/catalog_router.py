@@ -5,7 +5,9 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
+from ..analytics.cache import bump_business_cache
 from ..auth import get_current_user
+from ..business_configs import sanitize_csv_cell
 from ..database import get_db
 from ..models import AuditLog, BusinessProfile, CatalogItem, User
 from ..schemas import CatalogItemCreate, CatalogItemOut, CatalogItemUpdate
@@ -63,6 +65,7 @@ def create_catalog_item(
     ))
     db.commit()
     db.refresh(item)
+    bump_business_cache(business_id)
     return item
 
 
@@ -82,6 +85,7 @@ def update_catalog_item(
         setattr(item, k, v)
     db.commit()
     db.refresh(item)
+    bump_business_cache(business_id)
     return item
 
 
@@ -98,6 +102,7 @@ def delete_catalog_item(
         raise HTTPException(status_code=404, detail="Catalog item not found")
     db.delete(item)
     db.commit()
+    bump_business_cache(business_id)
     return {"status": "deleted"}
 
 
@@ -113,7 +118,7 @@ def export_catalog_csv(
     w = csv.writer(buf)
     w.writerow(["sku_or_code", "hsn_sac_code", "name", "category", "item_type", "unit_price", "unit_cost_cogs", "default_tax_rate", "stock_qty", "reorder_level"])
     for it in items:
-        w.writerow([it.sku_or_code, it.hsn_sac_code, it.name, it.category, it.item_type, it.unit_price, it.unit_cost_cogs, it.default_tax_rate, it.stock_qty, it.reorder_level])
+        w.writerow([sanitize_csv_cell(x) for x in [it.sku_or_code, it.hsn_sac_code, it.name, it.category, it.item_type, it.unit_price, it.unit_cost_cogs, it.default_tax_rate, it.stock_qty, it.reorder_level]])
     return StreamingResponse(
         iter([buf.getvalue()]),
         media_type="text/csv",
@@ -152,4 +157,5 @@ async def import_catalog_csv(
         ))
         created += 1
     db.commit()
+    bump_business_cache(business_id)
     return {"imported": created}

@@ -5,9 +5,122 @@
 @layer base {
   body {
     font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    @apply bg-slate-50 text-slate-900 antialiased;
   }
 }
 
 .card {
   @apply bg-white rounded-xl border border-slate-200/80 shadow-sm;
+}
+
+.card-hover {
+  @apply card transition-shadow duration-150 hover:shadow-md hover:border-slate-300/80;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native <dialog> modal scrolling & backdrop */
+dialog.iq-dialog {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  max-width: min(96vw, 56rem);
+  max-height: 92vh;
+  width: 100%;
+  overflow: visible;
+  margin: auto;
+}
+
+dialog.iq-dialog.iq-dialog-sm {
+  max-width: min(96vw, 28rem);
+}
+
+dialog.iq-dialog.iq-dialog-md {
+  max-width: min(96vw, 42rem);
+}
+
+dialog.iq-dialog.iq-dialog-xl {
+  max-width: min(96vw, 64rem);
+}
+
+dialog.iq-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.iq-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Mobile navigation drawer dialog */
+dialog.iq-drawer {
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  background: transparent;
+}
+
+dialog.iq-drawer:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.iq-drawer::backdrop {
+  background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Accessible single-row tab underline (shape indicator, not color alone) */
+.iq-tab {
+  position: relative;
+  white-space: nowrap;
+}
+
+.iq-tab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 0.5rem 0 0.5rem;
+  border-block-end: 2.5px solid #2563EB;
+  border-radius: 2px;
+}
+
+/* Subtle skeleton shimmer */
+.skeleton {
+  background: linear-gradient(90deg, #f1f5f9 25%, #e2e8f0 50%, #f1f5f9 75%);
+  background-size: 200% 100%;
+  border-radius: 0.5rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton {
+    animation: iq-shimmer 1.4s ease-in-out infinite;
+  }
+}
+
+@keyframes iq-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+/* Hide scrollbars cleanly inside horizontal tab scrollers */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }

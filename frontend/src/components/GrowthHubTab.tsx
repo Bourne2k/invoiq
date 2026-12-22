@@ -11,7 +11,8 @@ import {
   Target,
   TrendingUp,
 } from 'lucide-react';
-import { apiFetch, formatINR } from '../api';
+import { apiFetch, formatINR, formatWholeCurrency } from '../api';
+import { useToast } from './ui/Toast';
 import { BusinessProfile } from '../types';
 
 interface Props {
@@ -21,11 +22,13 @@ interface Props {
 }
 
 export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved }) => {
+  const toast = useToast();
   const [editingGoals, setEditingGoals] = useState(false);
   const [mTarget, setMTarget] = useState(String(data.goals.monthly_revenue_target));
   const [qTarget, setQTarget] = useState(String(data.goals.quarterly_revenue_target));
   const [aTarget, setATarget] = useState(String(data.goals.annual_revenue_target));
   const [gmTarget, setGmTarget] = useState(String(data.goals.target_gross_margin_pct));
+  const [dsoTarget, setDsoTarget] = useState(String(data.goals.target_dso_days ?? 20));
   const [milestoneLabel, setMilestoneLabel] = useState(data.goals.milestone_label || '');
   const [savingGoals, setSavingGoals] = useState(false);
 
@@ -70,11 +73,14 @@ export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved }) 
           quarterly_revenue_target: Number(qTarget),
           annual_revenue_target: Number(aTarget),
           target_gross_margin_pct: Number(gmTarget),
+          target_dso_days: Number(dsoTarget),
           milestone_label: milestoneLabel,
         }),
       });
       setEditingGoals(false);
       onGoalsSaved();
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to save goals.');
     } finally {
       setSavingGoals(false);
     }
@@ -176,20 +182,22 @@ export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved }) 
               <div className="text-[10px] font-bold uppercase text-blue-700 flex items-center gap-1">
                 <Filter className="w-3 h-3" /> Open Quote Pipeline
               </div>
-              <div className="text-base font-extrabold text-slate-900 mt-0.5">
-                {formatINR(data.quote_funnel.open_pipeline_value, business.currency)}
+              <div className="text-base font-extrabold text-slate-900 mt-0.5 tabular-nums">
+                {formatWholeCurrency(data.quote_funnel.open_pipeline_value, business.currency)}
               </div>
               <div className="text-[10px] text-slate-500">{data.quote_funnel.open_quotes_count} active quote(s)</div>
             </div>
             <div className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-100">
               <div className="text-[10px] font-bold uppercase text-emerald-700">Quote Win Rate</div>
-              <div className="text-base font-extrabold text-slate-900 mt-0.5">{data.quote_funnel.win_rate_pct}%</div>
-              <div className="text-[10px] text-slate-500">{data.quote_funnel.converted_count} converted to invoice</div>
+              <div className="text-base font-extrabold text-slate-900 mt-0.5 tabular-nums">{data.quote_funnel.win_rate_pct}%</div>
+              <div className="text-[10px] text-slate-500">
+                {data.quote_funnel.converted_count} converted{data.quote_funnel.avg_days_to_close != null ? ` • avg ${data.quote_funnel.avg_days_to_close}d` : ''}
+              </div>
             </div>
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
               <div className="text-[10px] font-bold uppercase text-slate-600">Annualized Run-Rate</div>
-              <div className="text-base font-extrabold text-slate-900 mt-0.5">
-                {formatINR(data.attainment.annualized_run_rate, business.currency)}
+              <div className="text-base font-extrabold text-slate-900 mt-0.5 tabular-nums">
+                {formatWholeCurrency(data.attainment.annualized_run_rate, business.currency)}
               </div>
               <div className="text-[10px] text-slate-500">Based on trailing 3M pace</div>
             </div>
@@ -217,25 +225,33 @@ export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved }) 
         </div>
 
         {editingGoals && (
-          <form onSubmit={handleSaveGoals} className="p-4 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 md:grid-cols-6 gap-3 text-xs">
-            <div className="md:col-span-2">
+          <form onSubmit={handleSaveGoals} className="p-4 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+            <div className="sm:col-span-2">
               <label className="block font-semibold text-slate-600 mb-1">Aspiration / Milestone Title</label>
               <input value={milestoneLabel} onChange={(e) => setMilestoneLabel(e.target.value)} className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5" />
             </div>
             <div>
+              <label className="block font-semibold text-slate-600 mb-1">Target Gross Margin %</label>
+              <input type="number" min="1" max="95" step="0.5" value={gmTarget} onChange={(e) => setGmTarget(e.target.value)} className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5" />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Target DSO (Days)</label>
+              <input type="number" min="1" max="120" value={dsoTarget} onChange={(e) => setDsoTarget(e.target.value)} className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5" />
+            </div>
+            <div>
               <label className="block font-semibold text-slate-600 mb-1">Monthly Target</label>
-              <input type="number" value={mTarget} onChange={(e) => setMTarget(e.target.value)} className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5" />
+              <input type="number" min="1" value={mTarget} onChange={(e) => setMTarget(e.target.value)} className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5" />
             </div>
             <div>
               <label className="block font-semibold text-slate-600 mb-1">Quarterly Target</label>
-              <input type="number" value={qTarget} onChange={(e) => setQTarget(e.target.value)} className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5" />
+              <input type="number" min="1" value={qTarget} onChange={(e) => setQTarget(e.target.value)} className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5" />
             </div>
             <div>
               <label className="block font-semibold text-slate-600 mb-1">Annual Target</label>
-              <input type="number" value={aTarget} onChange={(e) => setATarget(e.target.value)} className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5" />
+              <input type="number" min="1" value={aTarget} onChange={(e) => setATarget(e.target.value)} className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5" />
             </div>
             <div className="flex items-end">
-              <button type="submit" disabled={savingGoals} className="w-full flex items-center justify-center gap-1.5 py-2 rounded-lg bg-blue-600 text-white font-semibold hover:bg-blue-700">
+              <button type="submit" disabled={savingGoals} className="w-full flex items-center justify-center gap-1.5 py-2 rounded-lg bg-blue-600 text-white font-semibold hover:bg-blue-700 disabled:opacity-60">
                 <Save className="w-3.5 h-3.5" /> {savingGoals ? 'Saving...' : 'Save Goals'}
               </button>
             </div>
@@ -334,7 +350,7 @@ export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved }) 
                 <span className="text-blue-700">+{priceLiftPct}%</span>
               </div>
               <input type="range" min="0" max="25" value={priceLiftPct} onChange={(e) => setPriceLiftPct(Number(e.target.value))} className="w-full accent-blue-600" />
-              <div className="text-[10px] text-slate-500 mt-1">100% flows straight to gross profit</div>
+              <div className="text-[10px] text-slate-500 mt-1">100% flows to gross profit (zero-elasticity estimate)</div>
             </div>
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
               <div className="flex justify-between font-semibold mb-1.5">

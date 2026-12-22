@@ -1,18 +1,30 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Globe, Plus, Save, Settings, Trash2 } from 'lucide-react';
+import { Download, Globe, Plus, Save, Settings, Trash2, X } from 'lucide-react';
 import { apiFetch, downloadWithAuth } from '../api';
 import { InvoicePreview } from '../components/InvoicePreview';
+import { useToast } from '../components/ui/Toast';
 import { BusinessConfigSpec, BusinessProfile, CatalogItem, Client, CurrencySpec, Invoice, InvoiceItem } from '../types';
 
 interface Props {
   business: BusinessProfile;
   config: BusinessConfigSpec;
   currencies: Record<string, CurrencySpec>;
+  editingInvoice?: Invoice | null;
+  onClearEdit?: () => void;
   onOpenSettings: () => void;
   onSaved: () => void;
 }
 
-export const InvoiceBuilderPage: React.FC<Props> = ({ business, config, currencies, onOpenSettings, onSaved }) => {
+export const InvoiceBuilderPage: React.FC<Props> = ({
+  business,
+  config,
+  currencies,
+  editingInvoice = null,
+  onClearEdit,
+  onOpenSettings,
+  onSaved,
+}) => {
+  const toast = useToast();
   const [clients, setClients] = useState<Client[]>([]);
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [clientId, setClientId] = useState<number>(0);
@@ -54,20 +66,73 @@ export const InvoiceBuilderPage: React.FC<Props> = ({ business, config, currenci
   const [error, setError] = useState('');
 
   useEffect(() => {
+    setSavedInvoice(null);
+    setError('');
     setTheme((config.default_theme as any) || 'classic_corporate');
-    setTerms(config.default_terms || '');
-    setMetadata({});
-    setExtraCharges({});
-    setSupplyType('domestic');
-    setCurrency(business.currency || 'INR');
-    setExchangeRate(1.0);
+    const due = new Date();
+    due.setDate(due.getDate() + (business.default_payment_terms || 15));
+    const defaultDueStr = due.toISOString().slice(0, 10);
+
     Promise.all([
       apiFetch<Client[]>(`/api/businesses/${business.id}/clients`),
       apiFetch<CatalogItem[]>(`/api/businesses/${business.id}/catalog`),
     ]).then(([cl, cat]) => {
       setClients(cl);
       setCatalog(cat);
+
+      if (editingInvoice && editingInvoice.business_id === business.id) {
+        setClientId(editingInvoice.client_id);
+        setDocType((editingInvoice.doc_type as any) || 'invoice');
+        setStatus((editingInvoice.status === 'draft' ? 'draft' : 'sent') as any);
+        setSupplyType((editingInvoice.supply_type as any) || 'domestic');
+        setCurrency(editingInvoice.currency || business.currency || 'INR');
+        setExchangeRate(editingInvoice.exchange_rate || 1.0);
+        setIssueDate(editingInvoice.issue_date);
+        setDueDate(editingInvoice.due_date);
+        setNotes(editingInvoice.notes || '');
+        setTerms(editingInvoice.terms || config.default_terms || '');
+        try {
+          setExtraCharges(JSON.parse(editingInvoice.extra_charges_json || '{}'));
+        } catch {
+          setExtraCharges({});
+        }
+        try {
+          setMetadata(JSON.parse(editingInvoice.metadata_json || '{}'));
+        } catch {
+          setMetadata({});
+        }
+        setCartDiscountPct(0);
+        setItems(
+          (editingInvoice.items || []).map((it) => ({
+            catalog_item_id: it.catalog_item_id ?? null,
+            item_name: it.item_name,
+            description: it.description || '',
+            hsn_sac_code: it.hsn_sac_code || '',
+            item_category: it.item_category || 'General',
+            quantity: it.quantity,
+            unit_label: it.unit_label || config.default_unit_label || 'pcs',
+            unit_price: it.unit_price,
+            unit_cost_snapshot: it.unit_cost_snapshot,
+            discount_pct: it.discount_pct || 0,
+            tax_rate: it.tax_rate || 0,
+          }))
+        );
+        return;
+      }
+
+      setDocType('invoice');
+      setStatus('sent');
+      setTerms(config.default_terms || '');
+      setMetadata({});
+      setExtraCharges({});
+      setSupplyType('domestic');
+      setCurrency(business.currency || 'INR');
+      setExchangeRate(1.0);
+      setIssueDate(new Date().toISOString().slice(0, 10));
+      setDueDate(defaultDueStr);
+      setCartDiscountPct(0);
       if (cl.length > 0) setClientId(cl[0].id);
+      else setClientId(0);
       if (cat.length > 0) {
         const first = cat[0];
         setItems([
@@ -85,9 +150,24 @@ export const InvoiceBuilderPage: React.FC<Props> = ({ business, config, currenci
             tax_rate: first.default_tax_rate,
           },
         ]);
+      } else {
+        setItems([
+          {
+            catalog_item_id: null,
+            item_name: '',
+            description: '',
+            hsn_sac_code: '',
+            item_category: 'General',
+            quantity: 1,
+            unit_label: config.default_unit_label || 'pcs',
+            unit_price: 0,
+            discount_pct: 0,
+            tax_rate: config.default_tax_rate || 18,
+          },
+        ]);
       }
     });
-  }, [business.id]);
+  }, [business.id, editingInvoice?.id]);
 
   const selectedClient = clients.find((c) => c.id === clientId) || null;
 
@@ -167,29 +247,38 @@ export const InvoiceBuilderPage: React.FC<Props> = ({ business, config, currenci
     setSaving(true);
     setError('');
     try {
-      const inv = await apiFetch<Invoice>(`/api/businesses/${business.id}/invoices`, {
-        method: 'POST',
-        body: JSON.stringify({
-          client_id: clientId,
-          doc_type: docType,
-          status,
-          supply_type: supplyType,
-          currency,
-          exchange_rate: Number(exchangeRate) || 1.0,
-          issue_date: issueDate,
-          due_date: dueDate,
-          cart_discount_pct: cartDiscountPct,
-          extra_charges: extraCharges,
-          metadata,
-          notes,
-          terms,
-          items: validItems,
-        }),
-      });
+      const payload = {
+        client_id: clientId,
+        doc_type: docType,
+        status,
+        supply_type: supplyType,
+        currency,
+        exchange_rate: Number(exchangeRate) || 1.0,
+        issue_date: issueDate,
+        due_date: dueDate,
+        cart_discount_pct: cartDiscountPct,
+        extra_charges: extraCharges,
+        metadata,
+        notes,
+        terms,
+        items: validItems,
+      };
+      const isUpdating = Boolean(editingInvoice && editingInvoice.business_id === business.id);
+      const inv = await apiFetch<Invoice>(
+        isUpdating
+          ? `/api/businesses/${business.id}/invoices/${editingInvoice!.id}`
+          : `/api/businesses/${business.id}/invoices`,
+        {
+          method: isUpdating ? 'PUT' : 'POST',
+          body: JSON.stringify(payload),
+        }
+      );
       setSavedInvoice(inv);
+      toast.success(isUpdating ? `Updated ${inv.invoice_number}.` : `Saved ${inv.invoice_number}.`);
       onSaved();
     } catch (e: any) {
       setError(e.message);
+      toast.error(e.message);
     } finally {
       setSaving(false);
     }
@@ -201,7 +290,18 @@ export const InvoiceBuilderPage: React.FC<Props> = ({ business, config, currenci
     <div className="p-6 max-w-[1520px] mx-auto space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Live Split-Screen Invoice Builder</h1>
+          <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2">
+            {editingInvoice ? `Editing ${editingInvoice.invoice_number}` : 'Live Split-Screen Invoice Builder'}
+            {editingInvoice && onClearEdit && (
+              <button
+                type="button"
+                onClick={onClearEdit}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-200 text-slate-700 text-[11px] font-semibold hover:bg-slate-300"
+              >
+                <X className="w-3 h-3" /> New Blank
+              </button>
+            )}
+          </h1>
           <p className="text-xs text-slate-500">
             Adaptive schema active for <span className="font-semibold text-blue-700">{config.label}</span> — supports Domestic GST &amp; 0% LUT Foreign Exports.
           </p>
@@ -247,7 +347,7 @@ export const InvoiceBuilderPage: React.FC<Props> = ({ business, config, currenci
             disabled={saving}
             className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 shadow-sm"
           >
-            <Save className="w-3.5 h-3.5" /> {saving ? 'Saving...' : `Save ${docType === 'quote' ? 'Quote' : 'Invoice'}`}
+            <Save className="w-3.5 h-3.5" /> {saving ? 'Saving...' : editingInvoice ? 'Update Document' : `Save ${docType === 'quote' ? 'Quote' : 'Invoice'}`}
           </button>
         </div>
       </div>
@@ -515,7 +615,7 @@ export const InvoiceBuilderPage: React.FC<Props> = ({ business, config, currenci
             supplyType={supplyType}
             currency={currency}
             exchangeRate={exchangeRate}
-            invoiceNumber={savedInvoice?.invoice_number || ''}
+            invoiceNumber={savedInvoice?.invoice_number || editingInvoice?.invoice_number || ''}
             issueDate={issueDate}
             dueDate={dueDate}
             items={items}

@@ -426,3 +426,55 @@ def test_phase_c_unified_spa_and_pwa_assets(client):
         ic = client.get(icon_path)
         assert ic.status_code == 200
         assert ic.content[:4] == b"\x89PNG"
+
+
+def test_dashboard_bundle_pagination_gstin_checksum_and_recurring_toggle(client, auth_headers):
+    from app.analytics.growth_and_gst import compute_gstin_check_digit, validate_gstin
+    from app.business_configs import sanitize_csv_cell
+
+    # 1. Real GSTIN mod-36 check-digit verification
+    valid_prefix = "24AABCN8821K1Z"
+    real_gstin = valid_prefix + compute_gstin_check_digit(valid_prefix)
+    assert validate_gstin(real_gstin) is True
+    bad_char = "0" if real_gstin[-1] != "0" else "1"
+    assert validate_gstin(valid_prefix + bad_char) is False
+
+    # 2. CSV formula injection sanitizer
+    assert sanitize_csv_cell("=CMD|' /C calc'!A0").startswith("'")
+    assert sanitize_csv_cell(-123.45) == -123.45
+
+    # 3. Single-roundtrip dashboard bundle with honest ML metrics & payment-date collected basis
+    bizs = client.get("/api/businesses", headers=auth_headers).json()
+    bid = bizs[0]["id"]
+    bundle = client.get(f"/api/analytics/{bid}/dashboard-bundle", headers=auth_headers)
+    assert bundle.status_code == 200
+    data = bundle.json()
+    assert {"overview", "forecast", "anomalies"}.issubset(data.keys())
+    fm = data["forecast"]["metrics"]
+    assert fm["collected_basis"] == "payment_date"
+    assert fm["confidence_tier"] in ("High", "Moderate", "Low (Volatile)")
+    assert fm["anchor_month"] is not None
+
+    # 4. Server-side pagination + X-Total-Count header
+    paged = client.get(f"/api/businesses/{bid}/invoices?page=1&page_size=10", headers=auth_headers)
+    assert paged.status_code == 200
+    assert len(paged.json()) == 10
+    assert int(paged.headers["x-total-count"]) >= 100
+
+    # 5. Recurring schedule pause/resume toggle
+    recs = client.get(f"/api/businesses/{bid}/recurring", headers=auth_headers).json()
+    assert len(recs) >= 1
+    rid = recs[0]["id"]
+    orig_active = recs[0]["is_active"]
+    toggled = client.put(f"/api/businesses/{bid}/recurring/{rid}", headers=auth_headers, json={"is_active": not orig_active})
+    assert toggled.status_code == 200
+    assert toggled.json()["is_active"] is (not orig_active)
+    # Restore
+    client.put(f"/api/businesses/{bid}/recurring/{rid}", headers=auth_headers, json={"is_active": orig_active})
+
+    # 6. GSTR-1 reports 0 GSTIN warnings across valid seeded workspaces
+    for b in bizs[:3]:
+        g1 = client.get(f"/api/analytics/{b['id']}/gstr1", headers=auth_headers).json()
+        assert g1["business_gstin_valid"] is True
+        assert g1["counts"]["gstin_warnings"] == 0
+

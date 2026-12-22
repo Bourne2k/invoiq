@@ -1,4 +1,4 @@
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from sqlalchemy import (
     Boolean,
     Column,
@@ -15,6 +15,10 @@ from sqlalchemy.orm import relationship
 from .database import Base
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -23,7 +27,7 @@ class User(Base):
     email = Column(String(180), unique=True, index=True, nullable=False)
     password_hash = Column(String(255), nullable=False)
     role = Column(String(40), default="owner", nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=_utcnow, nullable=False)
 
     businesses = relationship("BusinessProfile", back_populates="user", cascade="all, delete-orphan")
     audit_logs = relationship("AuditLog", back_populates="user")
@@ -49,7 +53,7 @@ class BusinessProfile(Base):
     lut_arn = Column(String(80), default="", nullable=True)
     bank_details = Column(Text, default="", nullable=True)
     config_json = Column(Text, default="{}", nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=_utcnow, nullable=False)
 
     user = relationship("User", back_populates="businesses")
     clients = relationship("Client", back_populates="business", cascade="all, delete-orphan")
@@ -75,7 +79,7 @@ class Client(Base):
     tax_id = Column(String(60), default="", nullable=True)
     billing_address = Column(Text, default="", nullable=True)
     credit_limit = Column(Float, default=0.0, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=_utcnow, nullable=False)
 
     business = relationship("BusinessProfile", back_populates="clients")
     invoices = relationship("Invoice", back_populates="client")
@@ -136,7 +140,7 @@ class Invoice(Base):
     notes = Column(Text, default="", nullable=True)
     terms = Column(Text, default="", nullable=True)
     metadata_json = Column(Text, default="{}", nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=_utcnow, nullable=False)
 
     business = relationship("BusinessProfile", back_populates="invoices")
     client = relationship("Client", back_populates="invoices")
@@ -212,7 +216,7 @@ class AuditLog(Base):
     action = Column(String(80), nullable=False)
     entity_type = Column(String(60), nullable=False)
     entity_id = Column(Integer, nullable=True)
-    timestamp = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    timestamp = Column(DateTime, default=_utcnow, nullable=False, index=True)
     details_json = Column(Text, default="{}", nullable=False)
 
     business = relationship("BusinessProfile", back_populates="audit_logs")

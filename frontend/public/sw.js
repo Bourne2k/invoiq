@@ -1,5 +1,5 @@
 /* InvoIQ Service Worker — App-Shell Caching with Live API Passthrough */
-const CACHE_NAME = 'invoiq-shell-v2';
+const CACHE_NAME = 'invoiq-shell-v3';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -51,7 +51,24 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets: stale-while-revalidate
+  // Vite content-hashed assets: cache-first for maximum speed
+  if (url.origin === self.location.origin && url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          if (res.ok && res.type === 'basic') {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(req, copy));
+          }
+          return res;
+        });
+      })
+    );
+    return;
+  }
+
+  // Other static assets: stale-while-revalidate
   if (url.origin === self.location.origin) {
     event.respondWith(
       caches.match(req).then((cached) => {

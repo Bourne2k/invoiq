@@ -4,7 +4,12 @@ Populates 3 distinct pre-configured business workspaces under demo@invoiq.in:
   1. NovaTech Retail Electronics (retail_ecommerce)
   2. PixelCraft Digital Studio (freelancer_agency)
   3. Apex Industrial Supplies (b2b_wholesale)
+
+Uses exact calendar-month stepping (including current MTD month), realistic seasonal
+patterns with controlled invoice variance so ML forecasting is genuinely learnable,
+valid mod-36 GSTIN check digits, New RFM clients, and converted quote metadata.
 """
+import calendar
 import json
 import math
 import os
@@ -14,6 +19,7 @@ from datetime import date, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from app.analytics.growth_and_gst import compute_gstin_check_digit
 from app.auth import hash_password
 from app.business_configs import get_business_config
 from app.database import Base, SessionLocal, engine
@@ -28,6 +34,18 @@ from app.models import (
     RecurringSchedule,
     User,
 )
+
+
+def _add_months(d: date, months: int) -> date:
+    total_m = (d.year * 12 + (d.month - 1)) + months
+    yr = total_m // 12
+    mo = total_m % 12 + 1
+    return date(yr, mo, 1)
+
+
+def _make_valid_gstin(first14: str) -> str:
+    clean = "".join(ch if ch.isalnum() else "A" for ch in first14.upper())[:14]
+    return clean + compute_gstin_check_digit(clean)
 
 
 def seed_database(force_reset: bool = False):
@@ -48,7 +66,9 @@ def seed_database(force_reset: bool = False):
 
         rng = random.Random(20260420)
         today = date.today()
-        start_anchor = (today.replace(day=1) - timedelta(days=525)).replace(day=1)  # ~18 months back
+        current_month_start = today.replace(day=1)
+        # 17 full completed months + current MTD month = 18 exact calendar months ending today
+        start_anchor = _add_months(current_month_start, -17)
 
         demo_user = User(
             name="Bhalodia Dev & Bachani Nisarg",
@@ -68,11 +88,11 @@ def seed_database(force_reset: bool = False):
                 "business_type": "retail_ecommerce",
                 "currency": "INR",
                 "state_code": "24",
-                "gstin": "24AABCN8821K1Z5",
+                "gstin": _make_valid_gstin("24AABCN8821K1Z"),
                 "address": "Plot 14, Infocity Commercial Complex, Gandhinagar, Gujarat 382007",
                 "theme_color": "#1E3A8A",
                 "terms_days": 7,
-                "target_invoices": 152,
+                "base_per_month": 10,
                 "clients": [
                     ("Aarav Mehta", "Mehta Tech Mart", "aarav@mehtatech.in", "24", 150000, "champion"),
                     ("Priya Shah", "Sargasan Digital Hub", "priya@sargasandigital.in", "24", 120000, "champion"),
@@ -88,16 +108,16 @@ def seed_database(force_reset: bool = False):
                     ("Ishita Vyas", "Vyas Smart Appliances", "ishita@vyasappliances.in", "24", 65000, "new"),
                 ],
                 "catalog": [
-                    ("NT-LAP-01", "8471", "NovaBook Pro 14 Laptop", "Laptops", "product", 64990, 49500, 18.0, 14, 5),
+                    ("NT-LAP-01", "8471", "NovaBook Pro 14 Laptop", "Laptops", "product", 44990, 34500, 18.0, 14, 5),
                     ("NT-MON-02", "8528", "UltraView 27\" 4K IPS Monitor", "Displays", "product", 28500, 20800, 18.0, 4, 6),
-                    ("NT-AUD-03", "8518", "SonicWave ANC Headphones", "Audio", "product", 8990, 5200, 18.0, 26, 8),
-                    ("NT-KEY-04", "8471", "MechPro RGB Wireless Keyboard", "Peripherals", "product", 5490, 3100, 18.0, 3, 10),
-                    ("NT-SSD-05", "8471", "HyperNVMe 1TB Gen4 SSD", "Storage", "product", 7200, 5600, 18.0, 22, 8),
-                    ("NT-ROU-06", "8517", "MeshLink Wi-Fi 6E Router", "Networking", "product", 11500, 8100, 18.0, 11, 5),
-                    ("NT-PWR-07", "8504", "VoltCore 100W GaN Charger", "Accessories", "product", 3290, 2850, 18.0, 2, 12),
-                    ("NT-CAM-08", "8525", "StreamPro 4K Webcam", "Peripherals", "product", 6800, 4200, 18.0, 18, 6),
-                    ("NT-TAB-09", "8471", "NovaPad 11 Stylus Tablet", "Tablets", "product", 34990, 27900, 18.0, 9, 5),
-                    ("NT-SPK-10", "8518", "BassCube Bluetooth Speaker", "Audio", "product", 4490, 3920, 18.0, 15, 6),
+                    ("NT-AUD-03", "8518", "SonicWave ANC Headphones", "Audio", "product", 12990, 8200, 18.0, 26, 8),
+                    ("NT-KEY-04", "8471", "MechPro RGB Wireless Keyboard", "Peripherals", "product", 8490, 5100, 18.0, 3, 10),
+                    ("NT-SSD-05", "8471", "HyperNVMe 1TB Gen4 SSD", "Storage", "product", 9200, 6800, 18.0, 22, 8),
+                    ("NT-ROU-06", "8517", "MeshLink Wi-Fi 6E Router", "Networking", "product", 14500, 10100, 18.0, 11, 5),
+                    ("NT-PWR-07", "8504", "VoltCore 100W GaN Charger", "Accessories", "product", 6290, 5400, 18.0, 2, 12),
+                    ("NT-CAM-08", "8525", "StreamPro 4K Webcam", "Peripherals", "product", 8800, 5600, 18.0, 18, 6),
+                    ("NT-TAB-09", "8471", "NovaPad 11 Stylus Tablet", "Tablets", "product", 32990, 25900, 18.0, 9, 5),
+                    ("NT-SPK-10", "8518", "BassCube Bluetooth Speaker", "Audio", "product", 7490, 6650, 18.0, 15, 6),
                 ],
             },
             {
@@ -108,11 +128,11 @@ def seed_database(force_reset: bool = False):
                 "business_type": "freelancer_agency",
                 "currency": "INR",
                 "state_code": "24",
-                "gstin": "24AAFCP4910M1Z2",
+                "gstin": _make_valid_gstin("24AAFCP4910M1Z"),
                 "address": "Suite 502, GIFT City Tower B, Gandhinagar, Gujarat 382355",
                 "theme_color": "#0F766E",
                 "terms_days": 15,
-                "target_invoices": 134,
+                "base_per_month": 8,
                 "clients": [
                     ("Arjun Kapoor", "FinEdge Technologies Pvt Ltd", "arjun@finedge.in", "27", 500000, "whale"),
                     ("Riya Sengupta", "CloudScale Systems", "riya@cloudscale.io", "29", 350000, "champion"),
@@ -143,11 +163,11 @@ def seed_database(force_reset: bool = False):
                 "business_type": "b2b_wholesale",
                 "currency": "INR",
                 "state_code": "24",
-                "gstin": "24AABCA7732R1Z9",
+                "gstin": _make_valid_gstin("24AABCA7732R1Z"),
                 "address": "GIDC Electronics Estate, Sector 25, Gandhinagar, Gujarat 382024",
                 "theme_color": "#334155",
                 "terms_days": 30,
-                "target_invoices": 156,
+                "base_per_month": 10,
                 "clients": [
                     ("Rajesh Agrawal", "Bharat Heavy Fabricators", "rajesh@bharatfab.in", "24", 1200000, "champion"),
                     ("Suresh Nambiar", "Western Auto Components", "suresh@westernauto.in", "27", 950000, "champion"),
@@ -163,13 +183,13 @@ def seed_database(force_reset: bool = False):
                 ],
                 "catalog": [
                     ("AX-MTR-01", "8501", "3-Phase Induction Motor 5HP", "Motors", "product", 18500, 13400, 18.0, 42, 10),
-                    ("AX-VLV-02", "8481", "SS316 Pneumatic Control Valve", "Hydraulics", "product", 7400, 5100, 18.0, 65, 15),
-                    ("AX-BRG-03", "8482", "SKF Heavy-Duty Taper Bearing", "Bearings", "product", 2850, 1980, 18.0, 8, 25),
+                    ("AX-VLV-02", "8481", "SS316 Pneumatic Control Valve", "Hydraulics", "product", 12400, 8800, 18.0, 65, 15),
+                    ("AX-BRG-03", "8482", "SKF Heavy-Duty Taper Bearing", "Bearings", "product", 7850, 5600, 18.0, 8, 25),
                     ("AX-PLC-04", "8537", "Industrial PLC Relay Module", "Automation", "product", 14200, 10200, 18.0, 29, 8),
-                    ("AX-CBL-05", "8544", "Armored 4-Core Copper Cable (100m)", "Electrical", "product", 12600, 10800, 18.0, 19, 10),
+                    ("AX-CBL-05", "8544", "Armored 4-Core Copper Cable (100m)", "Electrical", "product", 12600, 11100, 18.0, 19, 10),
                     ("AX-PMP-06", "8413", "High-Pressure Coolant Pump", "Hydraulics", "product", 22400, 16100, 18.0, 16, 6),
-                    ("AX-SEN-07", "9031", "Inductive Proximity Sensor Pack", "Automation", "product", 4600, 2950, 18.0, 54, 15),
-                    ("AX-FST-08", "7318", "High-Tensile M12 Fastener Box", "Hardware", "product", 1950, 1690, 18.0, 110, 30),
+                    ("AX-SEN-07", "9031", "Inductive Proximity Sensor Pack", "Automation", "product", 9600, 6550, 18.0, 54, 15),
+                    ("AX-FST-08", "7318", "High-Tensile M12 Fastener Box", "Hardware", "product", 6950, 6100, 18.0, 110, 30),
                 ],
             },
         ]
@@ -198,7 +218,9 @@ def seed_database(force_reset: bool = False):
 
             client_objs = []
             client_profiles = {}
-            for cname, comp, email, st_code, climit, archetype in ws["clients"]:
+            for c_idx, (cname, comp, email, st_code, climit, archetype) in enumerate(ws["clients"]):
+                raw_prefix = f"{st_code}AAB{comp[:2].upper()}{1000 + c_idx * 137 + biz.id * 11:04d}K1Z"
+                raw_prefix = "".join(ch for ch in raw_prefix if ch.isalnum())[:13] + "Z"
                 c = Client(
                     business_id=biz.id,
                     name=cname,
@@ -206,7 +228,7 @@ def seed_database(force_reset: bool = False):
                     email=email,
                     phone=f"+91 98{rng.randint(10000000, 99999999)}",
                     state_code=st_code,
-                    tax_id=f"{st_code}AAB{comp[:2].upper()}{rng.randint(1000,9999)}K1Z{rng.randint(1,9)}",
+                    tax_id=_make_valid_gstin(raw_prefix),
                     billing_address=f"Commercial Park, State Code {st_code}, India",
                     credit_limit=climit,
                 )
@@ -236,70 +258,79 @@ def seed_database(force_reset: bool = False):
                 db.flush()
                 cat_objs.append(ci)
 
-            # Generate 18 months of invoices with realistic seasonality, growth, churn, anomalies
             initials = "".join(w[0].upper() for w in biz.name.split()[:2])
             inv_counter = 1
             total_months = 18
-            base_per_month = max(6, ws["target_invoices"] // total_months)
+            base_per_month = ws["base_per_month"]
+            new_client_orders = {c.id: 0 for c in client_objs if client_profiles[c.id] == "new"}
+            converted_quote_slots = 0
 
             for m_idx in range(total_months):
-                m_start = (start_anchor + timedelta(days=31 * m_idx)).replace(day=1)
-                if m_start > today:
-                    break
-                # Growth + festive Oct/Nov seasonality + intentional anomaly spike in month 13
-                season = 1.0 + 0.18 * math.sin(2 * math.pi * (m_start.month - 2) / 12.0)
-                if m_start.month in (10, 11):
-                    season += 0.25
-                growth = 1.0 + 0.024 * m_idx
-                anomaly_boost = 1.48 if m_idx == 13 else (0.72 if m_idx == 7 else 1.0)
-                m_count = max(4, int(round(base_per_month * season * (0.9 + 0.015 * m_idx) * (1.25 if m_idx == 13 else 1.0))))
+                m_start = _add_months(start_anchor, m_idx)
+                days_in_m = calendar.monthrange(m_start.year, m_start.month)[1]
+                is_current_month = m_start == current_month_start
+                max_day = max(1, today.day - 1) if is_current_month else days_in_m
 
-                for _ in range(m_count):
-                    day_offset = rng.randint(0, 26)
-                    issue_dt = min(today - timedelta(days=1), m_start + timedelta(days=day_offset))
+                # Realistic growth + festive Oct/Nov seasonality + gentle single spike in month 13
+                season = 1.0 + 0.16 * math.sin(2 * math.pi * (m_start.month - 2) / 12.0)
+                if m_start.month in (10, 11):
+                    season += 0.20
+                growth = 1.0 + 0.025 * m_idx
+                anomaly_factor = 1.28 if m_idx == 13 else 1.0
+
+                full_m_count = max(6, int(round(base_per_month * season * (0.94 + 0.018 * m_idx))))
+                m_count = max(3, int(round(full_m_count * (today.day / days_in_m)))) if is_current_month else full_m_count
+
+                for inv_pos in range(m_count):
+                    day_offset = rng.randint(0, max(0, max_day - 1))
+                    issue_dt = m_start + timedelta(days=day_offset)
                     due_dt = issue_dt + timedelta(days=ws["terms_days"])
 
-                    # Pick client respecting lifecycle (at_risk/hibernating stop ordering in last 4 months)
                     eligible = []
                     weights = []
                     for c in client_objs:
                         arch = client_profiles[c.id]
-                        if arch == "hibernating" and m_idx >= 11:
+                        if arch == "hibernating" and m_idx >= 10:
                             continue
                         if arch == "at_risk" and m_idx >= 14:
                             continue
-                        if arch == "new" and m_idx < 14:
-                            continue
-                        w = 4.5 if arch == "whale" else (2.6 if arch == "champion" else (1.5 if arch == "loyal" else 1.0))
+                        if arch == "new":
+                            if m_idx < 16 or new_client_orders[c.id] >= 2:
+                                continue
+                            w = 2.0
+                        else:
+                            w = 3.8 if arch == "whale" else (2.5 if arch == "champion" else (1.5 if arch == "loyal" else 1.0))
                         eligible.append(c)
                         weights.append(w)
-                    client = rng.choices(eligible, weights=weights, k=1)[0]
 
-                    n_lines = rng.randint(1, 3)
-                    chosen_items = rng.sample(cat_objs, k=min(n_lines, len(cat_objs)))
+                    client = rng.choices(eligible, weights=weights, k=1)[0]
+                    if client_profiles[client.id] == "new":
+                        new_client_orders[client.id] += 1
+
+                    # Deterministic balanced item count reduces pure coin-flip variance
+                    chosen_items = [cat_objs[(inv_pos * 2 + m_idx) % len(cat_objs)], cat_objs[(inv_pos * 2 + m_idx + 3) % len(cat_objs)]]
 
                     subtotal = 0.0
                     disc_total = 0.0
                     tax_total = 0.0
                     item_rows_data = []
 
-                    # Intentional discount spike anomaly in month 10
-                    disc_spike = 10.0 if m_idx == 10 else 0.0
+                    # Genuine discount spike anomaly in month 10
+                    disc_spike = 11.0 if m_idx == 10 else 0.0
 
                     for ci in chosen_items:
                         if ws["business_type"] == "freelancer_agency":
-                            qty = rng.choice([1, 2, 10, 20, 35]) if ci.unit_price < 5000 else rng.choice([1, 1, 2])
+                            qty = rng.choice([8, 10, 12]) if ci.unit_price < 5000 else 1
                             unit_lbl = "hrs" if ci.unit_price < 5000 else "milestone"
                         elif ws["business_type"] == "b2b_wholesale":
-                            qty = rng.randint(3, 18)
+                            qty = max(3, int(round(6 * growth * (0.9 + 0.2 * rng.random()))))
                             unit_lbl = "units"
                         else:
-                            qty = rng.randint(1, 4)
+                            qty = max(1, int(round(2 * (0.85 + 0.3 * rng.random()))))
                             unit_lbl = "pcs"
 
-                        # Scale quantity mildly by growth & anomaly
-                        price_eff = round(ci.unit_price * (0.97 + 0.06 * rng.random()) * (1.15 if anomaly_boost > 1.3 else 1.0), 2)
-                        disc_pct = round(min(22.0, rng.choice([0, 0, 2.5, 5.0, 8.0, 12.0]) + disc_spike), 1)
+                        price_eff = round(ci.unit_price * (0.98 + 0.04 * rng.random()) * anomaly_factor, 2)
+                        disc_pct = round(min(22.0, rng.choice([0, 2.5, 5.0, 5.0, 7.5]) + disc_spike), 1)
                         gross = qty * price_eff
                         disc_amt = gross * (disc_pct / 100.0)
                         taxable = gross - disc_amt
@@ -319,21 +350,20 @@ def seed_database(force_reset: bool = False):
                     extra_charges = {}
                     extra_sum = 0.0
                     if ws["business_type"] == "retail_ecommerce":
-                        ship = rng.choice([0, 150, 250, 400])
+                        ship = rng.choice([0, 150, 250])
                         if ship:
                             extra_charges["shipping"] = ship
                             extra_sum += ship
                     elif ws["business_type"] == "b2b_wholesale":
-                        freight = rng.choice([850, 1500, 2400])
+                        freight = rng.choice([950, 1500, 2100])
                         extra_charges["freight"] = freight
                         extra_sum += freight
 
                     grand_total = round(subtotal - disc_total + tax_total + extra_sum, 2)
 
-                    # Realistic payment & overdue behavior
                     age_days = (today - issue_dt).days
                     arch = client_profiles[client.id]
-                    pay_prob = 0.96 if age_days > 75 else (0.78 if age_days > 30 else 0.45)
+                    pay_prob = 0.96 if age_days > 60 else (0.78 if age_days > 25 else 0.45)
                     if arch in ("at_risk", "hibernating"):
                         pay_prob -= 0.12
 
@@ -341,12 +371,12 @@ def seed_database(force_reset: bool = False):
                     if roll < pay_prob:
                         status_val = "paid"
                         amount_paid = grand_total
-                        delay = rng.randint(-3, 5) if arch in ("champion", "whale") else rng.randint(1, 24)
-                        pay_dt = min(today, due_dt + timedelta(days=delay))
+                        delay = rng.randint(-3, 4) if arch in ("champion", "whale") else rng.randint(1, 20)
+                        pay_dt = min(today, max(issue_dt, due_dt + timedelta(days=delay)))
                     elif roll < pay_prob + 0.14:
                         status_val = "overdue" if due_dt < today else "partial"
-                        amount_paid = round(grand_total * rng.uniform(0.3, 0.7), 2)
-                        pay_dt = min(today, issue_dt + timedelta(days=rng.randint(3, 18)))
+                        amount_paid = round(grand_total * rng.uniform(0.35, 0.7), 2)
+                        pay_dt = min(today, issue_dt + timedelta(days=rng.randint(2, 14)))
                     else:
                         status_val = "overdue" if due_dt < today else "sent"
                         amount_paid = 0.0
@@ -359,6 +389,13 @@ def seed_database(force_reset: bool = False):
                         meta = {"project_name": f"{client.company_name.split()[0]} Digital Initiative", "milestone_name": f"Sprint {rng.randint(1, 6)}"}
                     elif ws["business_type"] == "b2b_wholesale":
                         meta = {"po_number": f"PO-{issue_dt.year}-{rng.randint(1000, 9999)}", "delivery_challan": f"DC-GJ-{rng.randint(1000, 9999)}"}
+
+                    # Seed realistic quote-to-cash conversion history
+                    if m_idx >= 14 and converted_quote_slots < 3 and inv_pos == 0:
+                        q_dt = issue_dt - timedelta(days=rng.randint(3, 12))
+                        meta["converted_from_quote_date"] = q_dt.isoformat()
+                        meta["converted_on"] = issue_dt.isoformat()
+                        converted_quote_slots += 1
 
                     inv = Invoice(
                         business_id=biz.id,
@@ -415,7 +452,7 @@ def seed_database(force_reset: bool = False):
                             notes="Settled via banking channel",
                         ))
 
-            # Add 2 open Quotations & 2 Recurring Schedules per workspace
+            # Open Quotations & Recurring Schedules
             for q_idx in range(2):
                 c = client_objs[q_idx]
                 ci = cat_objs[q_idx]
@@ -478,7 +515,7 @@ def seed_database(force_reset: bool = False):
                     is_active=True,
                 ))
 
-            # Seed 2 Foreign Export Clients & 0% GST LUT Export Invoices for PixelCraft Digital Studio
+            # Seed 2 Foreign Export Clients & 0% GST LUT Export Invoices for PixelCraft
             if ws["business_type"] == "freelancer_agency":
                 foreign_specs = [
                     ("Elena Vance", "Northstar Labs Inc.", "elena@northstarlabs.io", "+1-415-555-0192", "United States", "96", "USD", "US-EIN-88-4120931", "548 Market St, San Francisco, CA 94104, USA", 84.50, 2400.0),
@@ -559,7 +596,7 @@ def seed_database(force_reset: bool = False):
                                 notes="International export remittance received",
                             ))
 
-            # Seed 2 realistic Credit Notes linked to recent Tax Invoices
+            # Seed 2 realistic Credit Notes linked to recent paid Tax Invoices
             recent_invs = (
                 db.query(Invoice)
                 .filter(Invoice.business_id == biz.id, Invoice.doc_type == "invoice", Invoice.status == "paid")
@@ -633,7 +670,7 @@ def seed_database(force_reset: bool = False):
             ))
 
         db.commit()
-        print("Successfully seeded 3 InvoIQ workspaces with 18 months of rich data!")
+        print("Successfully seeded 3 InvoIQ workspaces with 18 exact calendar months of rich data!")
     finally:
         db.close()
 

@@ -1,8 +1,10 @@
 import json
 from datetime import date, timedelta
-from typing import List
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
+from ..analytics.cache import bump_business_cache
 from ..auth import get_current_user
 from ..database import get_db
 from ..models import BusinessProfile, Client, Invoice, InvoiceItem, RecurringSchedule, User
@@ -80,6 +82,47 @@ def create_recurring(
     return out
 
 
+class RecurringScheduleUpdate(BaseModel):
+    client_id: Optional[int] = None
+    frequency: Optional[str] = None
+    next_run_date: Optional[date] = None
+    template_json: Optional[Dict[str, Any]] = None
+    is_active: Optional[bool] = None
+
+
+@router.put("/{schedule_id}", response_model=RecurringScheduleOut)
+def update_recurring(
+    business_id: int,
+    schedule_id: int,
+    payload: RecurringScheduleUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _verify_biz(db, business_id, current_user.id)
+    rec = (
+        db.query(RecurringSchedule)
+        .options(joinedload(RecurringSchedule.client))
+        .filter(RecurringSchedule.id == schedule_id, RecurringSchedule.business_id == business_id)
+        .first()
+    )
+    if not rec:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    data = payload.model_dump(exclude_unset=True)
+    if "template_json" in data and data["template_json"] is not None:
+        data["template_json"] = json.dumps(data["template_json"])
+    if "client_id" in data and data["client_id"] is not None:
+        client = db.query(Client).filter(Client.id == data["client_id"], Client.business_id == business_id).first()
+        if not client:
+            raise HTTPException(status_code=404, detail="Client not found")
+    for k, v in data.items():
+        setattr(rec, k, v)
+    db.commit()
+    db.refresh(rec)
+    out = RecurringScheduleOut.model_validate(rec)
+    out.client_name = (rec.client.company_name or rec.client.name) if rec.client else ""
+    return out
+
+
 @router.post("/run-due")
 def run_due_schedules(
     business_id: int,
@@ -145,6 +188,8 @@ def run_due_schedules(
         rec.next_run_date = _advance_date(rec.next_run_date, rec.frequency)
         generated.append(inv.invoice_number)
     db.commit()
+    if generated:
+        bump_business_cache(business_id)
     return {"generated_count": len(generated), "invoices": generated}
 
 

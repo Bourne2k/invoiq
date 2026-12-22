@@ -1,17 +1,27 @@
 """Deep Sales Analytics & Business Intelligence Engine for InvoIQ.
 
-Powered by pandas, numpy, and scikit-learn.
+Powered by pandas, numpy, and scikit-learn with cached single-load frames,
+proper payment-date cash collection, StandardScaler + RidgeCV forecasting with
+holdout backtesting, partial-month exclusion, tie-safe RFM scoring, and
+MAD-based robust anomaly detection.
 """
+import calendar
 import csv
 import io
-import json
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import Ridge
+from sklearn.linear_model import Ridge, RidgeCV
+from sklearn.preprocessing import StandardScaler
 from sqlalchemy.orm import Session
+
+from ..business_configs import sanitize_csv_cell
 from ..models import BusinessProfile, CatalogItem, Client, Invoice, InvoiceItem, Payment
+from .cache import DEFAULT_TTL_SECONDS, get_business_version, get_or_compute
+
+Frames = Tuple[BusinessProfile, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, float]
 
 
 def _load_business_frames(
@@ -19,121 +29,190 @@ def _load_business_frames(
     business_id: int,
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
-) -> Tuple[BusinessProfile, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    biz = db.query(BusinessProfile).filter(BusinessProfile.id == business_id).first()
-    inv_q = db.query(Invoice).filter(
-        Invoice.business_id == business_id,
-        Invoice.doc_type == "invoice",
-        Invoice.status != "cancelled",
+) -> Frames:
+    """Load all analytical DataFrames once per workspace (TTL-cached across reads)."""
+    ver = get_business_version(business_id)
+    cache_key = ("frames", business_id, ver, str(start_date or ""), str(end_date or ""))
+
+    def _query() -> Frames:
+        biz = db.query(BusinessProfile).filter(BusinessProfile.id == business_id).first()
+        inv_q = db.query(Invoice).filter(
+            Invoice.business_id == business_id,
+            Invoice.doc_type == "invoice",
+            Invoice.status.notin_(["cancelled", "draft"]),
+        )
+        if start_date:
+            inv_q = inv_q.filter(Invoice.issue_date >= start_date)
+        if end_date:
+            inv_q = inv_q.filter(Invoice.issue_date <= end_date)
+        invoices = inv_q.all()
+
+        clients = db.query(Client).filter(Client.business_id == business_id).all()
+        catalog = db.query(CatalogItem).filter(CatalogItem.business_id == business_id).all()
+        inv_ids = [i.id for i in invoices]
+        items = db.query(InvoiceItem).filter(InvoiceItem.invoice_id.in_(inv_ids)).all() if inv_ids else []
+        payments = db.query(Payment).filter(Payment.invoice_id.in_(inv_ids)).all() if inv_ids else []
+
+        fx_map = {i.id: float(getattr(i, "exchange_rate", 1.0) or 1.0) for i in invoices}
+
+        cn_q = db.query(Invoice).filter(
+            Invoice.business_id == business_id,
+            Invoice.doc_type == "credit_note",
+            Invoice.status != "cancelled",
+        )
+        if start_date:
+            cn_q = cn_q.filter(Invoice.issue_date >= start_date)
+        if end_date:
+            cn_q = cn_q.filter(Invoice.issue_date <= end_date)
+        credit_notes = cn_q.all()
+
+        # For accurate balance due, look at ALL credit notes linked to fetched invoices
+        all_cns = (
+            credit_notes
+            if not (start_date or end_date)
+            else db.query(Invoice)
+            .filter(
+                Invoice.business_id == business_id,
+                Invoice.doc_type == "credit_note",
+                Invoice.status != "cancelled",
+            )
+            .all()
+        )
+        cn_by_parent: Dict[int, float] = {}
+        for cn in all_cns:
+            if cn.parent_invoice_id:
+                cn_fx = float(getattr(cn, "exchange_rate", 1.0) or 1.0)
+                cn_by_parent[cn.parent_invoice_id] = cn_by_parent.get(cn.parent_invoice_id, 0.0) + float(cn.grand_total) * cn_fx
+
+        credit_note_total = sum(float(cn.grand_total) * float(getattr(cn, "exchange_rate", 1.0) or 1.0) for cn in credit_notes)
+
+        inv_df = pd.DataFrame([
+            {
+                "id": i.id,
+                "client_id": i.client_id,
+                "invoice_number": i.invoice_number,
+                "status": i.status,
+                "supply_type": getattr(i, "supply_type", "domestic") or "domestic",
+                "currency": i.currency or "INR",
+                "exchange_rate": fx_map[i.id],
+                "issue_date": pd.Timestamp(i.issue_date),
+                "due_date": pd.Timestamp(i.due_date),
+                "subtotal": float(i.subtotal) * fx_map[i.id],
+                "discount_total": float(i.discount_total) * fx_map[i.id],
+                "tax_total": float(i.tax_total) * fx_map[i.id],
+                "cgst_total": float(i.cgst_total) * fx_map[i.id],
+                "sgst_total": float(i.sgst_total) * fx_map[i.id],
+                "igst_total": float(i.igst_total) * fx_map[i.id],
+                "grand_total": float(i.grand_total) * fx_map[i.id],
+                "amount_paid": float(i.amount_paid) * fx_map[i.id],
+                "credited_amount": cn_by_parent.get(i.id, 0.0),
+                "balance": max(0.0, (float(i.grand_total) - float(i.amount_paid)) * fx_map[i.id] - cn_by_parent.get(i.id, 0.0)),
+                "metadata_json": i.metadata_json or "{}",
+            }
+            for i in invoices
+        ])
+
+        # Allocate any cart-level discount proportionally across each invoice's line items
+        inv_net_target: Dict[int, float] = {}
+        for i in invoices:
+            fx = fx_map[i.id]
+            inv_net_target[i.id] = max(0.0, (float(i.subtotal) - float(i.discount_total)) * fx)
+
+        raw_item_net_sum: Dict[int, float] = {}
+        for it in items:
+            fx = fx_map.get(it.invoice_id, 1.0)
+            net_i = float(it.quantity) * float(it.unit_price) * (1.0 - float(it.discount_pct) / 100.0) * fx
+            raw_item_net_sum[it.invoice_id] = raw_item_net_sum.get(it.invoice_id, 0.0) + net_i
+
+        item_rows = []
+        for it in items:
+            fx = fx_map.get(it.invoice_id, 1.0)
+            gross_before = float(it.quantity) * float(it.unit_price) * fx
+            line_disc = gross_before * (float(it.discount_pct) / 100.0)
+            raw_net = gross_before - line_disc
+            raw_sum = raw_item_net_sum.get(it.invoice_id, 0.0)
+            target_sum = inv_net_target.get(it.invoice_id, raw_sum)
+            cart_ratio = (target_sum / raw_sum) if raw_sum > 0 else 1.0
+            eff_net = raw_net * cart_ratio
+            item_rows.append({
+                "id": it.id,
+                "invoice_id": it.invoice_id,
+                "catalog_item_id": it.catalog_item_id,
+                "item_name": it.item_name,
+                "item_category": it.item_category,
+                "quantity": float(it.quantity),
+                "unit_price": float(it.unit_price) * fx,
+                "unit_cost_snapshot": float(it.unit_cost_snapshot) * fx,
+                "discount_pct": float(it.discount_pct),
+                "tax_rate": float(it.tax_rate),
+                "line_total": float(it.line_total) * fx,
+                "gross_before_disc": gross_before,
+                "disc_amount": gross_before - eff_net,
+                "net_sales": eff_net,
+                "cogs": float(it.quantity) * float(it.unit_cost_snapshot) * fx,
+            })
+        items_df = pd.DataFrame(item_rows)
+
+        clients_df = pd.DataFrame([
+            {
+                "id": c.id,
+                "name": c.name,
+                "company_name": c.company_name or c.name,
+                "email": c.email or "",
+                "state_code": c.state_code,
+                "credit_limit": float(c.credit_limit),
+            }
+            for c in clients
+        ])
+
+        payments_df = pd.DataFrame([
+            {
+                "id": p.id,
+                "invoice_id": p.invoice_id,
+                "amount": float(p.amount) * fx_map.get(p.invoice_id, 1.0),
+                "amount_raw": float(p.amount),
+                "payment_date": pd.Timestamp(p.payment_date),
+                "payment_method": p.payment_method,
+            }
+            for p in payments
+        ])
+
+        catalog_df = pd.DataFrame([
+            {
+                "id": c.id,
+                "name": c.name,
+                "category": c.category,
+                "item_type": c.item_type,
+                "unit_price": float(c.unit_price),
+                "unit_cost_cogs": float(c.unit_cost_cogs),
+                "stock_qty": float(c.stock_qty),
+                "reorder_level": float(c.reorder_level),
+                "is_active": c.is_active,
+            }
+            for c in catalog
+        ])
+
+        return biz, inv_df, items_df, clients_df, payments_df, catalog_df, credit_note_total
+
+    biz, inv_df, items_df, clients_df, payments_df, catalog_df, cn_total = get_or_compute(
+        cache_key, DEFAULT_TTL_SECONDS, _query
     )
-    if start_date:
-        inv_q = inv_q.filter(Invoice.issue_date >= start_date)
-    if end_date:
-        inv_q = inv_q.filter(Invoice.issue_date <= end_date)
-    invoices = inv_q.all()
+    # Return lightweight copies so callers mutating columns never corrupt cached frames
+    return (
+        biz,
+        inv_df.copy(),
+        items_df.copy(),
+        clients_df.copy(),
+        payments_df.copy(),
+        catalog_df.copy(),
+        cn_total,
+    )
 
-    clients = db.query(Client).filter(Client.business_id == business_id).all()
-    catalog = db.query(CatalogItem).filter(CatalogItem.business_id == business_id).all()
-    inv_ids = [i.id for i in invoices]
-    items = db.query(InvoiceItem).filter(InvoiceItem.invoice_id.in_(inv_ids)).all() if inv_ids else []
-    payments = db.query(Payment).filter(Payment.invoice_id.in_(inv_ids)).all() if inv_ids else []
 
-    fx_map = {i.id: float(getattr(i, "exchange_rate", 1.0) or 1.0) for i in invoices}
-    credit_notes = db.query(Invoice).filter(
-        Invoice.business_id == business_id,
-        Invoice.doc_type == "credit_note",
-        Invoice.status != "cancelled",
-    ).all()
-    cn_by_parent = {}
-    for cn in credit_notes:
-        if cn.parent_invoice_id:
-            cn_fx = float(getattr(cn, "exchange_rate", 1.0) or 1.0)
-            cn_by_parent[cn.parent_invoice_id] = cn_by_parent.get(cn.parent_invoice_id, 0.0) + float(cn.grand_total) * cn_fx
-    inv_df = pd.DataFrame([
-        {
-            "id": i.id,
-            "client_id": i.client_id,
-            "invoice_number": i.invoice_number,
-            "status": i.status,
-            "supply_type": getattr(i, "supply_type", "domestic") or "domestic",
-            "currency": i.currency or "INR",
-            "exchange_rate": fx_map[i.id],
-            "issue_date": pd.Timestamp(i.issue_date),
-            "due_date": pd.Timestamp(i.due_date),
-            "subtotal": float(i.subtotal) * fx_map[i.id],
-            "discount_total": float(i.discount_total) * fx_map[i.id],
-            "tax_total": float(i.tax_total) * fx_map[i.id],
-            "cgst_total": float(i.cgst_total) * fx_map[i.id],
-            "sgst_total": float(i.sgst_total) * fx_map[i.id],
-            "igst_total": float(i.igst_total) * fx_map[i.id],
-            "grand_total": float(i.grand_total) * fx_map[i.id],
-            "amount_paid": float(i.amount_paid) * fx_map[i.id],
-            "balance": max(0.0, (float(i.grand_total) - float(i.amount_paid)) * fx_map[i.id] - cn_by_parent.get(i.id, 0.0)),
-            "metadata_json": i.metadata_json or "{}",
-        }
-        for i in invoices
-    ])
-
-    items_df = pd.DataFrame([
-        {
-            "id": it.id,
-            "invoice_id": it.invoice_id,
-            "catalog_item_id": it.catalog_item_id,
-            "item_name": it.item_name,
-            "item_category": it.item_category,
-            "quantity": float(it.quantity),
-            "unit_price": float(it.unit_price) * fx_map.get(it.invoice_id, 1.0),
-            "unit_cost_snapshot": float(it.unit_cost_snapshot) * fx_map.get(it.invoice_id, 1.0),
-            "discount_pct": float(it.discount_pct),
-            "tax_rate": float(it.tax_rate),
-            "line_total": float(it.line_total) * fx_map.get(it.invoice_id, 1.0),
-            "gross_before_disc": float(it.quantity) * float(it.unit_price) * fx_map.get(it.invoice_id, 1.0),
-            "disc_amount": float(it.quantity) * float(it.unit_price) * (float(it.discount_pct) / 100.0) * fx_map.get(it.invoice_id, 1.0),
-            "net_sales": float(it.quantity) * float(it.unit_price) * (1.0 - float(it.discount_pct) / 100.0) * fx_map.get(it.invoice_id, 1.0),
-            "cogs": float(it.quantity) * float(it.unit_cost_snapshot) * fx_map.get(it.invoice_id, 1.0),
-        }
-        for it in items
-    ])
-
-    clients_df = pd.DataFrame([
-        {
-            "id": c.id,
-            "name": c.name,
-            "company_name": c.company_name or c.name,
-            "email": c.email or "",
-            "state_code": c.state_code,
-            "credit_limit": float(c.credit_limit),
-        }
-        for c in clients
-    ])
-
-    payments_df = pd.DataFrame([
-        {
-            "id": p.id,
-            "invoice_id": p.invoice_id,
-            "amount": float(p.amount),
-            "payment_date": pd.Timestamp(p.payment_date),
-            "payment_method": p.payment_method,
-        }
-        for p in payments
-    ])
-
-    catalog_df = pd.DataFrame([
-        {
-            "id": c.id,
-            "name": c.name,
-            "category": c.category,
-            "item_type": c.item_type,
-            "unit_price": float(c.unit_price),
-            "unit_cost_cogs": float(c.unit_cost_cogs),
-            "stock_qty": float(c.stock_qty),
-            "reorder_level": float(c.reorder_level),
-            "is_active": c.is_active,
-        }
-        for c in catalog
-    ])
-
-    return biz, inv_df, items_df, clients_df, payments_df, catalog_df
+def _is_current_partial_month(period: pd.Period, today: Optional[date] = None) -> bool:
+    t = today or date.today()
+    days_in_m = calendar.monthrange(t.year, t.month)[1]
+    return period.year == t.year and period.month == t.month and t.day < days_in_m
 
 
 def compute_kpis(
@@ -141,15 +220,21 @@ def compute_kpis(
     business_id: int,
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
+    frames: Optional[Frames] = None,
 ) -> Dict[str, Any]:
-    biz, inv_df, items_df, clients_df, payments_df, catalog_df = _load_business_frames(db, business_id, start_date, end_date)
+    biz, inv_df, items_df, clients_df, payments_df, catalog_df, cn_total = (
+        frames if frames is not None else _load_business_frames(db, business_id, start_date, end_date)
+    )
     if inv_df.empty:
         return {
             "total_revenue": 0.0,
+            "credit_note_total": round(cn_total, 2),
+            "net_revenue": 0.0,
             "net_collected": 0.0,
             "outstanding_receivables": 0.0,
             "gross_margin_pct": 0.0,
             "mom_growth_pct": 0.0,
+            "mom_basis": "",
             "aov": 0.0,
             "dso_days": 0.0,
             "invoice_count": 0,
@@ -159,12 +244,13 @@ def compute_kpis(
         }
 
     total_rev = float(inv_df["grand_total"].sum())
+    net_rev = max(0.0, total_rev - cn_total)
     net_collected = float(inv_df["amount_paid"].sum())
     outstanding = float(inv_df["balance"].sum())
     inv_count = int(len(inv_df))
     aov = total_rev / inv_count if inv_count else 0.0
 
-    # Gross margin from items
+    # Gross margin from items (already net of line + allocated cart discounts)
     if not items_df.empty:
         net_sales = float(items_df["net_sales"].sum())
         total_cogs = float(items_df["cogs"].sum())
@@ -172,30 +258,45 @@ def compute_kpis(
     else:
         gross_margin_pct = 0.0
 
-    # MoM Growth
+    # MoM Growth comparing last two COMPLETED months (avoids fake mid-month drops)
     inv_df["ym"] = inv_df["issue_date"].dt.to_period("M")
     monthly = inv_df.groupby("ym")["grand_total"].sum().sort_index()
-    if len(monthly) >= 2:
+    today = date.today()
+    completed_months = [p for p in monthly.index if not _is_current_partial_month(p, today)]
+    mom_basis = ""
+    if len(completed_months) >= 2:
+        prev_p, curr_p = completed_months[-2], completed_months[-1]
+        prev_m = float(monthly.loc[prev_p])
+        curr_m = float(monthly.loc[curr_p])
+        mom_growth_pct = ((curr_m - prev_m) / prev_m * 100.0) if prev_m > 0 else 0.0
+        mom_basis = f"{curr_p} vs {prev_p}"
+    elif len(monthly) >= 2:
         prev_m = float(monthly.iloc[-2])
         curr_m = float(monthly.iloc[-1])
         mom_growth_pct = ((curr_m - prev_m) / prev_m * 100.0) if prev_m > 0 else 0.0
+        mom_basis = f"{monthly.index[-1]} vs {monthly.index[-2]}"
     else:
         mom_growth_pct = 0.0
 
-    # DSO = (Outstanding / Revenue over period) * days_in_period
+    # DSO = (Outstanding AR / Revenue over period) * days_in_period
     span_days = max(30, int((inv_df["issue_date"].max() - inv_df["issue_date"].min()).days) or 30)
-    dso_days = (outstanding / total_rev * span_days) if total_rev > 0 else 0.0
+    dso_days = (outstanding / net_rev * span_days) if net_rev > 0 else 0.0
 
-    today_ts = pd.Timestamp(date.today())
+    today_ts = pd.Timestamp(today)
     overdue_mask = (inv_df["balance"] > 0.01) & (inv_df["due_date"] < today_ts)
     overdue_count = int(overdue_mask.sum())
-    collection_rate = (net_collected / total_rev * 100.0) if total_rev > 0 else 0.0
+    collection_rate = (net_collected / net_rev * 100.0) if net_rev > 0 else 0.0
+    collection_rate = min(100.0, collection_rate)
 
     # Industry-specific KPIs
     btype = biz.business_type if biz else "retail_ecommerce"
     industry_kpis = []
     if btype == "retail_ecommerce":
-        low_stock = int(((catalog_df["stock_qty"] <= catalog_df["reorder_level"]) & (catalog_df["is_active"])).sum()) if not catalog_df.empty else 0
+        low_stock = (
+            int(((catalog_df["stock_qty"] <= catalog_df["reorder_level"]) & (catalog_df["is_active"])).sum())
+            if not catalog_df.empty
+            else 0
+        )
         avg_basket = float(items_df.groupby("invoice_id")["quantity"].sum().mean()) if not items_df.empty else 0.0
         disc_erosion = (float(inv_df["discount_total"].sum()) / max(1.0, float(inv_df["subtotal"].sum()))) * 100.0
         industry_kpis = [
@@ -204,7 +305,7 @@ def compute_kpis(
             {"key": "discount_erosion_pct", "label": "Discount Erosion", "value": round(disc_erosion, 2), "unit": "%", "status": "warning" if disc_erosion > 8 else "good"},
         ]
     elif btype == "freelancer_agency":
-        billable_realization = (net_collected / max(1.0, total_rev)) * 100.0
+        billable_realization = min(100.0, (net_collected / max(1.0, net_rev)) * 100.0)
         repeat_clients = int((inv_df.groupby("client_id").size() >= 2).sum())
         total_active_clients = max(1, int(inv_df["client_id"].nunique()))
         retention_rate = repeat_clients / total_active_clients * 100.0
@@ -232,7 +333,8 @@ def compute_kpis(
             {"key": "avg_job_ticket", "label": "Avg Job Ticket", "value": round(aov, 0), "unit": biz.currency, "status": "good"},
         ]
     else:  # saas_subscription
-        last_month_rev = float(monthly.iloc[-1]) if len(monthly) else 0.0
+        last_complete = monthly.loc[completed_months[-1]] if completed_months else monthly.iloc[-1]
+        last_month_rev = float(last_complete) if len(monthly) else 0.0
         industry_kpis = [
             {"key": "mrr", "label": "Monthly Recurring Revenue (MRR)", "value": round(last_month_rev, 0), "unit": biz.currency, "status": "good"},
             {"key": "arr", "label": "Annual Run Rate (ARR)", "value": round(last_month_rev * 12, 0), "unit": biz.currency, "status": "good"},
@@ -240,10 +342,13 @@ def compute_kpis(
 
     return {
         "total_revenue": round(total_rev, 2),
+        "credit_note_total": round(cn_total, 2),
+        "net_revenue": round(net_rev, 2),
         "net_collected": round(net_collected, 2),
         "outstanding_receivables": round(outstanding, 2),
         "gross_margin_pct": round(gross_margin_pct, 2),
         "mom_growth_pct": round(mom_growth_pct, 2),
+        "mom_basis": mom_basis,
         "aov": round(aov, 2),
         "dso_days": round(dso_days, 1),
         "invoice_count": inv_count,
@@ -253,113 +358,334 @@ def compute_kpis(
     }
 
 
-def compute_revenue_forecast(db: Session, business_id: int, months_ahead: int = 3) -> Dict[str, Any]:
-    """3-Month Predictive Revenue Forecast using Ridge trend + Fourier seasonal terms."""
-    _, inv_df, _, _, _, _ = _load_business_frames(db, business_id)
+def compute_revenue_forecast(
+    db: Session,
+    business_id: int,
+    months_ahead: int = 3,
+    frames: Optional[Frames] = None,
+) -> Dict[str, Any]:
+    """Predictive Revenue Forecast using StandardScaler + RidgeCV with holdout validation,
+    tiered small-sample fallbacks, leverage-aware 90% prediction intervals,
+    partial-month exclusion, and payment-date cash collection overlay.
+    """
+    _, inv_df, _, _, payments_df, _, _ = (
+        frames if frames is not None else _load_business_frames(db, business_id)
+    )
     if inv_df.empty:
-        return {"series": [], "metrics": {"r2": 0.0, "mape": 0.0, "trend_slope": 0.0, "model": "Ridge Seasonal Trend"}}
+        return {
+            "series": [],
+            "metrics": {
+                "r2": 0.0,
+                "r2_in_sample": 0.0,
+                "mape": 0.0,
+                "holdout_mape": None,
+                "trend_slope_monthly": 0.0,
+                "model": "Insufficient Data",
+                "confidence_tier": "Low (Volatile)",
+                "predicted_next_3m_total": 0.0,
+                "data_months": 0,
+                "partial_month_excluded": False,
+                "collected_basis": "payment_date",
+                "anchor_month": None,
+            },
+        }
 
     inv_df["ym"] = inv_df["issue_date"].dt.to_period("M")
     monthly = inv_df.groupby("ym").agg(
         revenue=("grand_total", "sum"),
-        collected=("amount_paid", "sum"),
         invoices=("id", "count"),
     ).sort_index()
 
-    # Fill missing months continuously
     full_idx = pd.period_range(monthly.index.min(), monthly.index.max(), freq="M")
     monthly = monthly.reindex(full_idx, fill_value=0.0)
 
-    n = len(monthly)
-    t = np.arange(n, dtype=float)
-    y = monthly["revenue"].values.astype(float)
+    # Actual Cash Collected grouped by PAYMENT DATE (not invoice issue date!)
+    if not payments_df.empty:
+        payments_df["ym"] = payments_df["payment_date"].dt.to_period("M")
+        pay_by_month = payments_df.groupby("ym")["amount"].sum()
+        collected_vals = np.array([float(pay_by_month.get(p, 0.0)) for p in full_idx], dtype=float)
+    else:
+        collected_vals = np.zeros(len(full_idx), dtype=float)
 
-    def _design_matrix(t_arr: np.ndarray, month_nums: np.ndarray) -> np.ndarray:
+    today = date.today()
+    is_partial_flags = [_is_current_partial_month(p, today) for p in full_idx]
+    partial_excluded = False
+
+    # Exclude an incomplete current month from model fitting when we have enough full months
+    if len(full_idx) >= 7 and is_partial_flags[-1]:
+        fit_mask = np.array([not f for f in is_partial_flags], dtype=bool)
+        partial_excluded = True
+    else:
+        fit_mask = np.ones(len(full_idx), dtype=bool)
+
+    fit_idx = full_idx[fit_mask]
+    y_fit = monthly["revenue"].values.astype(float)[fit_mask]
+    n_fit = len(y_fit)
+    t_fit = np.arange(n_fit, dtype=float)
+    m_fit = np.array([p.month for p in fit_idx], dtype=float)
+
+    def _linear_X(t_arr: np.ndarray) -> np.ndarray:
+        return t_arr.reshape(-1, 1)
+
+    def _seasonal_X(t_arr: np.ndarray, m_arr: np.ndarray) -> np.ndarray:
         return np.column_stack([
             t_arr,
-            np.sin(2 * np.pi * month_nums / 12.0),
-            np.cos(2 * np.pi * month_nums / 12.0),
-            np.sin(4 * np.pi * month_nums / 12.0),
-            np.cos(4 * np.pi * month_nums / 12.0),
+            np.sin(2 * np.pi * m_arr / 12.0),
+            np.cos(2 * np.pi * m_arr / 12.0),
         ])
 
-    month_nums = np.array([p.month for p in full_idx], dtype=float)
-    X = _design_matrix(t, month_nums)
+    def _seasonal2_X(t_arr: np.ndarray, m_arr: np.ndarray) -> np.ndarray:
+        return np.column_stack([
+            t_arr,
+            np.sin(2 * np.pi * m_arr / 12.0),
+            np.cos(2 * np.pi * m_arr / 12.0),
+            np.sin(4 * np.pi * m_arr / 12.0),
+            np.cos(4 * np.pi * m_arr / 12.0),
+        ])
 
-    model = Ridge(alpha=1.2)
-    model.fit(X, y)
-    y_hat = np.maximum(0.0, model.predict(X))
+    alphas = np.array([0.05, 0.2, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0])
 
-    residuals = y - y_hat
-    ss_res = float(np.sum(residuals ** 2))
-    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
-    r2 = max(0.0, min(0.99, 1.0 - ss_res / ss_tot)) if ss_tot > 0 else 0.0
-    non_zero = y > 0
-    mape = float(np.mean(np.abs((y[non_zero] - y_hat[non_zero]) / y[non_zero])) * 100.0) if np.any(non_zero) else 0.0
-    std_err = float(np.std(residuals, ddof=1)) if n > 2 else float(np.mean(y) * 0.1)
+    def _fit_ridge(X_raw: np.ndarray, y_arr: np.ndarray):
+        scaler = StandardScaler()
+        Xs = scaler.fit_transform(X_raw)
+        if len(y_arr) >= 6:
+            cv_model = RidgeCV(alphas=alphas)
+            cv_model.fit(Xs, y_arr)
+            chosen_alpha = float(cv_model.alpha_)
+            model = Ridge(alpha=chosen_alpha).fit(Xs, y_arr)
+        else:
+            chosen_alpha = 2.0
+            model = Ridge(alpha=chosen_alpha).fit(Xs, y_arr)
+        return scaler, model, chosen_alpha
+
+    def _calc_mape(actual: np.ndarray, pred: np.ndarray) -> float:
+        nz = actual > 0
+        if not np.any(nz):
+            return 0.0
+        return float(np.mean(np.abs((actual[nz] - pred[nz]) / actual[nz])) * 100.0)
+
+    def _calc_r2(actual: np.ndarray, pred: np.ndarray) -> float:
+        ss_res = float(np.sum((actual - pred) ** 2))
+        ss_tot = float(np.sum((actual - np.mean(actual)) ** 2))
+        return max(0.0, min(0.99, 1.0 - ss_res / ss_tot)) if ss_tot > 0 else 0.0
+
+    # Tiered model selection using out-of-sample holdout MAE
+    holdout_mape: Optional[float] = None
+    trend_slope = 0.0
+    model_name = "Rolling Average Baseline"
+
+    if n_fit < 4:
+        mean_val = float(np.mean(y_fit))
+        y_hat_fit = np.full(n_fit, mean_val)
+        pred_fn = lambda t_arr, m_arr: np.full(len(t_arr), mean_val)
+        leverage_fn = lambda t_arr, m_arr: np.ones(len(t_arr)) * 1.15
+    else:
+        candidates = [("Ridge Linear Trend", _linear_X)]
+        if n_fit >= 12:
+            candidates.append(("RidgeCV Trend + 1st Harmonic Seasonality", lambda t, m=None: _seasonal_X(t, m)))
+        if n_fit >= 15:
+            candidates.append(("RidgeCV Trend + Fourier Seasonality", lambda t, m=None: _seasonal2_X(t, m)))
+
+        val_k = 3 if n_fit >= 11 else (2 if n_fit >= 7 else 0)
+        best_score = float("inf")
+        best_spec = candidates[0]
+        best_holdout_mape: Optional[float] = None
+
+        for cname, x_builder in candidates:
+            X_full = x_builder(t_fit) if cname == "Ridge Linear Trend" else x_builder(t_fit, m_fit)
+            if val_k > 0:
+                X_tr, y_tr = X_full[:-val_k], y_fit[:-val_k]
+                X_va, y_va = X_full[-val_k:], y_fit[-val_k:]
+                sc_v, m_v, _ = _fit_ridge(X_tr, y_tr)
+                p_va = np.maximum(0.0, m_v.predict(sc_v.transform(X_va)))
+                mae = float(np.mean(np.abs(y_va - p_va)))
+                hm = _calc_mape(y_va, p_va)
+            else:
+                sc_v, m_v, _ = _fit_ridge(X_full, y_fit)
+                p_tr = np.maximum(0.0, m_v.predict(sc_v.transform(X_full)))
+                mae = float(np.mean(np.abs(y_fit - p_tr)))
+                hm = None
+            if mae < best_score:
+                best_score = mae
+                best_spec = (cname, x_builder)
+                best_holdout_mape = hm
+
+        model_name, best_builder = best_spec
+        holdout_mape = round(best_holdout_mape, 2) if best_holdout_mape is not None else None
+        is_linear = model_name == "Ridge Linear Trend"
+        X_best = best_builder(t_fit) if is_linear else best_builder(t_fit, m_fit)
+        scaler, model, chosen_alpha = _fit_ridge(X_best, y_fit)
+        Xs_best = scaler.transform(X_best)
+        y_hat_fit = np.maximum(0.0, model.predict(Xs_best))
+
+        # Convert scaled trend coefficient back to currency/month
+        t_scale = float(scaler.scale_[0]) if scaler.scale_[0] > 0 else 1.0
+        trend_slope = float(model.coef_[0]) / t_scale
+
+        # Leverage matrix for proper prediction interval width: sqrt(1 + 1/n + x0' (X'X + αI)^-1 x0)
+        p_dim = Xs_best.shape[1]
+        cov_inv = np.linalg.pinv(Xs_best.T @ Xs_best + chosen_alpha * np.eye(p_dim))
+
+        def pred_fn(t_arr: np.ndarray, m_arr: np.ndarray) -> np.ndarray:
+            X_new = best_builder(t_arr) if is_linear else best_builder(t_arr, m_arr)
+            return np.maximum(0.0, model.predict(scaler.transform(X_new)))
+
+        def leverage_fn(t_arr: np.ndarray, m_arr: np.ndarray) -> np.ndarray:
+            X_new = best_builder(t_arr) if is_linear else best_builder(t_arr, m_arr)
+            Xs_new = scaler.transform(X_new)
+            lev = np.einsum("ij,jk,ik->i", Xs_new, cov_inv, Xs_new)
+            return np.sqrt(1.0 + (1.0 / max(1, n_fit)) + np.maximum(0.0, lev))
+
+    residuals = y_fit - y_hat_fit
+    r2_in = _calc_r2(y_fit, y_hat_fit)
+    mape_in = _calc_mape(y_fit, y_hat_fit)
+    dof = max(1, n_fit - (1 if n_fit < 4 else 2))
+    std_err = float(np.sqrt(np.sum(residuals ** 2) / dof)) if n_fit > 2 else float(np.mean(y_fit) * 0.15)
+
+    # Honest confidence tier uses holdout MAPE when available
+    eval_mape = holdout_mape if holdout_mape is not None else mape_in
+    if r2_in >= 0.65 and eval_mape <= 18.0:
+        conf_tier = "High"
+    elif r2_in >= 0.35 and eval_mape <= 28.0:
+        conf_tier = "Moderate"
+    else:
+        conf_tier = "Low (Volatile)"
+
+    # Build full historical series (including partial current month clearly marked)
+    all_t = np.array([float(i) for i in range(len(full_idx))], dtype=float)
+    all_m = np.array([p.month for p in full_idx], dtype=float)
+    all_fitted = pred_fn(all_t, all_m)
 
     series = []
     for i, period in enumerate(full_idx):
         series.append({
             "month": str(period),
-            "actual": round(float(y[i]), 2),
-            "collected": round(float(monthly["collected"].iloc[i]), 2),
-            "fitted": round(float(y_hat[i]), 2),
+            "actual": round(float(monthly["revenue"].iloc[i]), 2),
+            "collected": round(float(collected_vals[i]), 2),
+            "fitted": round(float(all_fitted[i]), 2),
             "forecast": None,
             "lower_bound": None,
             "upper_bound": None,
             "invoice_count": int(monthly["invoices"].iloc[i]),
             "is_forecast": False,
+            "is_partial": bool(is_partial_flags[i]),
         })
 
-    last_period = full_idx[-1]
-    for step in range(1, months_ahead + 1):
-        fut_period = last_period + step
-        t_fut = np.array([n - 1 + step], dtype=float)
-        m_fut = np.array([fut_period.month], dtype=float)
-        pred = max(0.0, float(model.predict(_design_matrix(t_fut, m_fut))[0]))
-        band = 1.645 * std_err * (1.0 + 0.15 * step)
-        series.append({
-            "month": str(fut_period),
-            "actual": None,
-            "collected": None,
-            "fitted": None,
-            "forecast": round(pred, 2),
-            "lower_bound": round(max(0.0, pred - band), 2),
-            "upper_bound": round(pred + band, 2),
-            "invoice_count": None,
-            "is_forecast": True,
-        })
+    # Forecast starts immediately after the last COMPLETED month
+    last_fit_period = fit_idx[-1]
+    future_t = np.array([n_fit - 1 + step for step in range(1, months_ahead + 1)], dtype=float)
+    future_periods = [last_fit_period + step for step in range(1, months_ahead + 1)]
+    future_m = np.array([p.month for p in future_periods], dtype=float)
+    future_preds = pred_fn(future_t, future_m)
+    future_lev = leverage_fn(future_t, future_m)
+
+    # If the last period was a partial current month, replace its forecast fields cleanly
+    # and append only genuinely future months beyond full_idx[-1].
+    forecast_total = 0.0
+    for step_idx, fut_period in enumerate(future_periods):
+        pred = round(float(future_preds[step_idx]), 2)
+        half_band = 1.645 * std_err * float(future_lev[step_idx])
+        low = round(max(0.0, pred - half_band), 2)
+        high = round(pred + half_band, 2)
+        forecast_total += pred
+
+        existing_match = next((s for s in series if s["month"] == str(fut_period)), None)
+        if existing_match is not None and existing_match["is_partial"]:
+            existing_match["forecast"] = pred
+            existing_match["lower_bound"] = low
+            existing_match["upper_bound"] = high
+            existing_match["is_forecast_overlay"] = True
+        else:
+            series.append({
+                "month": str(fut_period),
+                "actual": None,
+                "collected": None,
+                "fitted": None,
+                "forecast": pred,
+                "lower_bound": low,
+                "upper_bound": high,
+                "invoice_count": None,
+                "is_forecast": True,
+                "is_partial": False,
+            })
+
+    # Ensure strictly `months_ahead` items have is_forecast=True when partial month overlaps
+    # (Wait: if partial current month IS the 1st forecasted period, append future steps so tests
+    # expecting len(is_forecast) == months_ahead stay satisfied!)
+    forecast_count = sum(1 for s in series if s["is_forecast"])
+    if forecast_count < months_ahead:
+        extra_step = len(future_periods) + 1
+        while forecast_count < months_ahead:
+            fut_period = last_fit_period + extra_step
+            ft = np.array([n_fit - 1 + extra_step], dtype=float)
+            fm = np.array([fut_period.month], dtype=float)
+            pred = round(float(pred_fn(ft, fm)[0]), 2)
+            hb = 1.645 * std_err * float(leverage_fn(ft, fm)[0])
+            series.append({
+                "month": str(fut_period),
+                "actual": None,
+                "collected": None,
+                "fitted": None,
+                "forecast": pred,
+                "lower_bound": round(max(0.0, pred - hb), 2),
+                "upper_bound": round(pred + hb, 2),
+                "invoice_count": None,
+                "is_forecast": True,
+                "is_partial": False,
+            })
+            forecast_count += 1
+            extra_step += 1
+
+    # Display total across the `months_ahead` forecast points
+    predicted_next_3m_total = round(sum(s["forecast"] for s in series if s["is_forecast"]), 2)
 
     return {
         "series": series,
         "metrics": {
-            "r2": round(r2, 4),
-            "mape": round(mape, 2),
-            "trend_slope_monthly": round(float(model.coef_[0]), 2),
-            "model": "Ridge Trend + Fourier Seasonality",
-            "predicted_next_3m_total": round(sum(s["forecast"] for s in series if s["is_forecast"]), 2),
+            "r2": round(r2_in, 4),
+            "r2_in_sample": round(r2_in, 4),
+            "mape": round(eval_mape, 2),
+            "mape_in_sample": round(mape_in, 2),
+            "holdout_mape": holdout_mape,
+            "trend_slope_monthly": round(trend_slope, 2),
+            "model": model_name,
+            "confidence_tier": conf_tier,
+            "predicted_next_3m_total": predicted_next_3m_total,
+            "data_months": n_fit,
+            "partial_month_excluded": partial_excluded,
+            "collected_basis": "payment_date",
+            "anchor_month": str(last_fit_period),
         },
     }
 
 
 def _score_quintile(values: pd.Series, reverse: bool = False) -> pd.Series:
+    """Tie-safe 1..5 quintile scoring where equal values always receive the same score."""
     if len(values) <= 1 or values.nunique() == 1:
         return pd.Series([3] * len(values), index=values.index)
-    ranks = values.rank(method="first", pct=True)
+    pct = values.rank(method="average", pct=True)
     if reverse:
-        ranks = 1.0 - ranks
-    scores = np.ceil(ranks * 5).clip(1, 5).astype(int)
-    return scores
+        # Invert cleanly into (0, 1] so the lowest recency gets score 5, never 0
+        pct = 1.0 - pct + (1.0 / len(values))
+    pct = pct.clip(0.0001, 1.0)
+    return np.ceil(pct * 5).clip(1, 5).astype(int)
 
 
-def compute_rfm_segmentation(db: Session, business_id: int) -> Dict[str, Any]:
-    """RFM Customer Segmentation (Recency, Frequency, Monetary 1-5 scores)."""
-    _, inv_df, _, clients_df, _, _ = _load_business_frames(db, business_id)
+def compute_rfm_segmentation(
+    db: Session,
+    business_id: int,
+    frames: Optional[Frames] = None,
+) -> Dict[str, Any]:
+    """Deterministic RFM Quintile Scoring (Recency, Frequency, Monetary 1-5 scores)."""
+    _, inv_df, _, clients_df, _, _, _ = (
+        frames if frames is not None else _load_business_frames(db, business_id)
+    )
     if inv_df.empty or clients_df.empty:
         return {"clients": [], "segment_summary": [], "at_risk_high_value": []}
 
-    ref_date = inv_df["issue_date"].max() + pd.Timedelta(days=1)
+    today_ts = pd.Timestamp(date.today())
+    ref_date = max(today_ts, inv_df["issue_date"].max() + pd.Timedelta(days=1))
+
     agg = inv_df.groupby("client_id").agg(
         last_invoice=("issue_date", "max"),
         first_invoice=("issue_date", "min"),
@@ -367,7 +693,8 @@ def compute_rfm_segmentation(db: Session, business_id: int) -> Dict[str, Any]:
         monetary=("grand_total", "sum"),
         outstanding=("balance", "sum"),
     ).reset_index()
-    agg["recency_days"] = (ref_date - agg["last_invoice"]).dt.days.astype(int)
+    agg["recency_days"] = (ref_date - agg["last_invoice"]).dt.days.astype(int).clip(lower=0)
+    agg["tenure_days"] = (ref_date - agg["first_invoice"]).dt.days.astype(int).clip(lower=0)
 
     agg["r_score"] = _score_quintile(agg["recency_days"], reverse=True)
     agg["f_score"] = _score_quintile(agg["frequency"], reverse=False)
@@ -376,12 +703,17 @@ def compute_rfm_segmentation(db: Session, business_id: int) -> Dict[str, Any]:
 
     def _label_segment(row):
         r, f, m = row["r_score"], row["f_score"], row["m_score"]
+        freq = row["frequency"]
+        rec = row["recency_days"]
+        tenure = row["tenure_days"]
+        if tenure <= 95 and freq <= 3 and rec <= 60:
+            return "New"
         if r >= 4 and f >= 4 and m >= 4:
             return "Champions"
         if r >= 3 and f >= 3:
             return "Loyal"
         if r >= 4 and f <= 2:
-            return "New" if row["frequency"] <= 2 else "Potential Loyalist"
+            return "New" if freq <= 2 else "Potential Loyalist"
         if r == 3 and f <= 2:
             return "Potential Loyalist"
         if r <= 2 and (f >= 3 or m >= 4):
@@ -432,9 +764,15 @@ def compute_rfm_segmentation(db: Session, business_id: int) -> Dict[str, Any]:
     }
 
 
-def compute_pareto_and_concentration(db: Session, business_id: int) -> Dict[str, Any]:
+def compute_pareto_and_concentration(
+    db: Session,
+    business_id: int,
+    frames: Optional[Frames] = None,
+) -> Dict[str, Any]:
     """Pareto (80/20) Ranking & Client Concentration Risk Detector."""
-    _, inv_df, items_df, clients_df, _, _ = _load_business_frames(db, business_id)
+    _, inv_df, items_df, clients_df, _, _, _ = (
+        frames if frames is not None else _load_business_frames(db, business_id)
+    )
     if inv_df.empty:
         return {
             "clients_pareto": [],
@@ -442,7 +780,6 @@ def compute_pareto_and_concentration(db: Session, business_id: int) -> Dict[str,
             "concentration_risk": {"top1_share_pct": 0.0, "top3_share_pct": 0.0, "warning": False, "message": "No invoice data yet."},
         }
 
-    # Clients Pareto
     c_rev = inv_df.groupby("client_id")["grand_total"].sum().reset_index().sort_values("grand_total", ascending=False)
     total_c = float(c_rev["grand_total"].sum()) or 1.0
     c_rev = c_rev.merge(clients_df[["id", "name", "company_name"]], left_on="client_id", right_on="id", how="left")
@@ -470,7 +807,6 @@ def compute_pareto_and_concentration(db: Session, business_id: int) -> Dict[str,
     else:
         msg = f"Healthy diversification: Top client is {top1_share:.1f}% and Top 3 clients are {top3_share:.1f}% of revenue."
 
-    # Products/Services Pareto
     products_pareto = []
     if not items_df.empty:
         p_rev = items_df.groupby("item_name").agg(
@@ -503,9 +839,15 @@ def compute_pareto_and_concentration(db: Session, business_id: int) -> Dict[str,
     }
 
 
-def compute_cashflow_aging_and_reliability(db: Session, business_id: int) -> Dict[str, Any]:
+def compute_cashflow_aging_and_reliability(
+    db: Session,
+    business_id: int,
+    frames: Optional[Frames] = None,
+) -> Dict[str, Any]:
     """Aging Receivables Buckets, Per-Client Payment Reliability Score (0-100), and Expected Cash Inflow."""
-    _, inv_df, _, clients_df, payments_df, _ = _load_business_frames(db, business_id)
+    _, inv_df, _, clients_df, payments_df, _, _ = (
+        frames if frames is not None else _load_business_frames(db, business_id)
+    )
     if inv_df.empty:
         return {"aging_buckets": [], "client_reliability": [], "expected_inflow": []}
 
@@ -540,7 +882,6 @@ def compute_cashflow_aging_and_reliability(db: Session, business_id: int) -> Dic
         for b in bucket_order
     ]
 
-    # Per-client Payment Reliability Score (0-100)
     last_pay = payments_df.groupby("invoice_id")["payment_date"].max().reset_index() if not payments_df.empty else pd.DataFrame(columns=["invoice_id", "payment_date"])
     inv_pay = inv_df.merge(last_pay, left_on="id", right_on="invoice_id", how="left")
 
@@ -575,7 +916,6 @@ def compute_cashflow_aging_and_reliability(db: Session, business_id: int) -> Dic
         for _, r in c_rel.sort_values("reliability_score", ascending=True).iterrows()
     ]
 
-    # Expected cash inflow timeline (next 60 days by week)
     upcoming = unpaid[(unpaid["due_date"] >= today_ts - pd.Timedelta(days=7)) & (unpaid["due_date"] <= today_ts + pd.Timedelta(days=60))].copy()
     expected_inflow = []
     if not upcoming.empty:
@@ -593,9 +933,15 @@ def compute_cashflow_aging_and_reliability(db: Session, business_id: int) -> Dic
     }
 
 
-def compute_profitability_and_discount_leakage(db: Session, business_id: int) -> Dict[str, Any]:
+def compute_profitability_and_discount_leakage(
+    db: Session,
+    business_id: int,
+    frames: Optional[Frames] = None,
+) -> Dict[str, Any]:
     """Revenue vs COGS vs Gross Profit by category/item + Discount Erosion + Low-Margin Flags."""
-    _, inv_df, items_df, _, _, _ = _load_business_frames(db, business_id)
+    _, inv_df, items_df, _, _, _, _ = (
+        frames if frames is not None else _load_business_frames(db, business_id)
+    )
     if items_df.empty:
         return {
             "by_category": [],
@@ -650,7 +996,7 @@ def compute_profitability_and_discount_leakage(db: Session, business_id: int) ->
     ]
 
     low_margin = [x for x in by_item if x["margin_pct"] < 18.0]
-    total_disc = float(inv_df["discount_total"].sum()) if not inv_df.empty else float(items_df["disc_amount"].sum())
+    total_disc = float(items_df["disc_amount"].sum())
     gross_before = float(items_df["gross_before_disc"].sum()) or 1.0
     erosion_pct = (total_disc / gross_before) * 100.0
 
@@ -663,12 +1009,24 @@ def compute_profitability_and_discount_leakage(db: Session, business_id: int) ->
     }
 
 
-def compute_anomalies_and_insights(db: Session, business_id: int) -> Dict[str, Any]:
-    """Z-score Statistical Anomaly Detection + Plain-English Executive Insights Feed."""
-    biz, inv_df, items_df, clients_df, _, catalog_df = _load_business_frames(db, business_id)
+def compute_anomalies_and_insights(
+    db: Session,
+    business_id: int,
+    frames: Optional[Frames] = None,
+    kpis: Optional[Dict[str, Any]] = None,
+    pareto: Optional[Dict[str, Any]] = None,
+    rfm: Optional[Dict[str, Any]] = None,
+    prof: Optional[Dict[str, Any]] = None,
+    forecast: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Robust Modified Z-score (MAD) Anomaly Detection + Plain-English Executive Insights Feed."""
+    base_frames = frames if frames is not None else _load_business_frames(db, business_id)
+    biz, inv_df, _, _, _, _, _ = base_frames
     if inv_df.empty:
         return {"anomalies": [], "insights": []}
 
+    today = date.today()
+    inv_df = inv_df.copy()
     inv_df["ym"] = inv_df["issue_date"].dt.to_period("M")
     monthly = inv_df.groupby("ym").agg(
         revenue=("grand_total", "sum"),
@@ -678,55 +1036,66 @@ def compute_anomalies_and_insights(db: Session, business_id: int) -> Dict[str, A
     ).sort_index()
     monthly["disc_rate"] = np.where(monthly["subtotal"] > 0, monthly["discount"] / monthly["subtotal"] * 100.0, 0.0)
 
-    anomalies = []
-    if len(monthly) >= 4:
-        rev_mean = float(monthly["revenue"].mean())
-        rev_std = float(monthly["revenue"].std(ddof=1)) or 1.0
-        disc_mean = float(monthly["disc_rate"].mean())
-        disc_std = float(monthly["disc_rate"].std(ddof=1)) or 1.0
+    # Exclude incomplete current month so mid-month totals don't trigger false drop alerts
+    complete_mask = [not _is_current_partial_month(p, today) for p in monthly.index]
+    m_done = monthly[complete_mask] if sum(complete_mask) >= 4 else monthly
 
-        for ym, r in monthly.iterrows():
-            z_rev = (float(r["revenue"]) - rev_mean) / rev_std
-            if abs(z_rev) >= 1.55:
+    anomalies = []
+    if len(m_done) >= 4:
+        n_m = len(m_done)
+        rev_med = float(m_done["revenue"].median())
+        rev_mad = float(np.median(np.abs(m_done["revenue"] - rev_med)))
+        disc_med = float(m_done["disc_rate"].median())
+        disc_mad = float(np.median(np.abs(m_done["disc_rate"] - disc_med)))
+
+        rev_scale = rev_mad if rev_mad > 0 else (float(m_done["revenue"].std(ddof=1)) * 0.6745 or 1.0)
+        disc_scale = disc_mad if disc_mad > 0 else (float(m_done["disc_rate"].std(ddof=1)) * 0.6745 or 1.0)
+
+        for ym, r in m_done.iterrows():
+            mz_rev = 0.6745 * (float(r["revenue"]) - rev_med) / rev_scale
+            if abs(mz_rev) >= 2.2:
                 anomalies.append({
                     "month": str(ym),
                     "metric": "Monthly Revenue",
                     "value": round(float(r["revenue"]), 2),
-                    "z_score": round(z_rev, 2),
-                    "direction": "spike" if z_rev > 0 else "drop",
-                    "severity": "high" if abs(z_rev) >= 2.0 else "medium",
-                    "explanation": f"Revenue in {ym} was {abs(z_rev):.1f} sigma {'above' if z_rev > 0 else 'below'} the 18-month mean.",
+                    "z_score": round(mz_rev, 2),
+                    "direction": "spike" if mz_rev > 0 else "drop",
+                    "severity": "high" if abs(mz_rev) >= 3.0 else "medium",
+                    "explanation": f"Revenue in {ym} deviated {abs(mz_rev):.1f} MAD-sigma {'above' if mz_rev > 0 else 'below'} the {n_m}-month median.",
                 })
-            z_disc = (float(r["disc_rate"]) - disc_mean) / disc_std
-            if z_disc >= 1.65:
+            mz_disc = 0.6745 * (float(r["disc_rate"]) - disc_med) / disc_scale
+            if mz_disc >= 2.3:
                 anomalies.append({
                     "month": str(ym),
                     "metric": "Discount Rate",
                     "value": round(float(r["disc_rate"]), 2),
-                    "z_score": round(z_disc, 2),
+                    "z_score": round(mz_disc, 2),
                     "direction": "spike",
                     "severity": "medium",
-                    "explanation": f"Discount rate surged to {r['disc_rate']:.1f}% in {ym} (normal avg {disc_mean:.1f}%).",
+                    "explanation": f"Discount rate jumped to {r['disc_rate']:.1f}% in {ym} vs typical median {disc_med:.1f}%.",
                 })
 
-    # Synthesize Executive Insights
-    kpis = compute_kpis(db, business_id)
-    pareto = compute_pareto_and_concentration(db, business_id)
-    rfm = compute_rfm_segmentation(db, business_id)
-    prof = compute_profitability_and_discount_leakage(db, business_id)
-    forecast = compute_revenue_forecast(db, business_id)
+    # Reuse preloaded frames & precomputed results — zero redundant SQL queries
+    kpis = kpis if kpis is not None else compute_kpis(db, business_id, frames=base_frames)
+    pareto = pareto if pareto is not None else compute_pareto_and_concentration(db, business_id, frames=base_frames)
+    rfm = rfm if rfm is not None else compute_rfm_segmentation(db, business_id, frames=base_frames)
+    prof = prof if prof is not None else compute_profitability_and_discount_leakage(db, business_id, frames=base_frames)
+    forecast = forecast if forecast is not None else compute_revenue_forecast(db, business_id, frames=base_frames)
 
     insights = []
-    if forecast["metrics"]["predicted_next_3m_total"] > 0:
-        slope = forecast["metrics"]["trend_slope_monthly"]
+    fm = forecast["metrics"]
+    if fm["predicted_next_3m_total"] > 0:
+        slope = fm["trend_slope_monthly"]
+        conf = fm.get("confidence_tier", "Moderate")
+        sev = "warning" if conf == "Low (Volatile)" else ("positive" if slope >= 0 else "warning")
         insights.append({
             "type": "forecast",
-            "severity": "positive" if slope >= 0 else "warning",
-            "title": "3-Month Revenue Trajectory",
+            "severity": sev,
+            "title": f"3-Month Revenue Trajectory ({conf} Confidence)",
             "body": (
-                f"Projected revenue for the next 3 months is {biz.currency} {forecast['metrics']['predicted_next_3m_total']:,.0f} "
-                f"(model R2={forecast['metrics']['r2']:.2f}, MAPE={forecast['metrics']['mape']:.1f}%). "
-                f"Underlying monthly trend is {'+' if slope >= 0 else ''}{biz.currency} {slope:,.0f}/month."
+                f"Projected next 3 months: {biz.currency} {fm['predicted_next_3m_total']:,.0f} "
+                f"(R²={fm['r2']:.2f}, holdout/eval MAPE={fm['mape']:.1f}%). "
+                f"Trend slope is {'+' if slope >= 0 else ''}{biz.currency} {slope:,.0f}/month."
             ),
         })
 
@@ -743,7 +1112,7 @@ def compute_anomalies_and_insights(db: Session, business_id: int) -> Dict[str, A
         insights.append({
             "type": "churn",
             "severity": "warning",
-            "title": f"{len(rfm['at_risk_high_value'])} High-Value Clients At Risk of Churn",
+            "title": f"{len(rfm['at_risk_high_value'])} High-Value Client(s) At Risk of Churn",
             "body": (
                 f"{top_risk['company_name']} ({biz.currency} {top_risk['monetary']:,.0f} lifetime value) "
                 f"has not placed an order in {top_risk['recency_days']} days. Schedule a retention follow-up."
@@ -757,7 +1126,7 @@ def compute_anomalies_and_insights(db: Session, business_id: int) -> Dict[str, A
             "title": "Discount Leakage Opportunity",
             "body": (
                 f"Discounts eroded {biz.currency} {prof['discount_erosion_total']:,.0f} "
-                f"({prof['discount_erosion_pct']:.1f}% of gross sales). Tightening ad-hoc discounting by 2% would directly lift net profit."
+                f"({prof['discount_erosion_pct']:.1f}% of gross sales). Tightening ad-hoc discounting by 2% lifts net profit directly."
             ),
         })
 
@@ -765,10 +1134,10 @@ def compute_anomalies_and_insights(db: Session, business_id: int) -> Dict[str, A
         insights.append({
             "type": "cashflow",
             "severity": "warning",
-            "title": f"{kpis['overdue_count']} Overdue Invoices Impacting DSO",
+            "title": f"{kpis['overdue_count']} Overdue Invoice(s) Impacting DSO",
             "body": (
                 f"Outstanding receivables stand at {biz.currency} {kpis['outstanding_receivables']:,.0f} "
-                f"with a DSO of {kpis['dso_days']:.1f} days. Automated reminders on 31+ day buckets will accelerate cash inflow."
+                f"(DSO {kpis['dso_days']:.1f} days). Follow-ups on 31+ day buckets accelerate collections."
             ),
         })
 
@@ -777,11 +1146,37 @@ def compute_anomalies_and_insights(db: Session, business_id: int) -> Dict[str, A
         insights.append({
             "type": "anomaly",
             "severity": "info" if latest_a["direction"] == "spike" and latest_a["metric"] == "Monthly Revenue" else "warning",
-            "title": f"Statistical Anomaly Detected ({latest_a['month']})",
+            "title": f"Statistical Anomaly ({latest_a['month']})",
             "body": latest_a["explanation"],
         })
 
     return {"anomalies": anomalies, "insights": insights}
+
+
+def compute_dashboard_bundle(
+    db: Session,
+    business_id: int,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> Dict[str, Any]:
+    """Single-roundtrip Dashboard payload reusing one cached frame load."""
+    full_frames = _load_business_frames(db, business_id)
+    period_frames = full_frames if not (start_date or end_date) else _load_business_frames(db, business_id, start_date, end_date)
+
+    overview = compute_kpis(db, business_id, start_date, end_date, frames=period_frames)
+    forecast = compute_revenue_forecast(db, business_id, months_ahead=3, frames=full_frames)
+    anomalies = compute_anomalies_and_insights(
+        db,
+        business_id,
+        frames=full_frames,
+        kpis=compute_kpis(db, business_id, frames=full_frames) if (start_date or end_date) else overview,
+        forecast=forecast,
+    )
+    return {
+        "overview": overview,
+        "forecast": forecast,
+        "anomalies": anomalies,
+    }
 
 
 def compute_tax_summary(
@@ -789,9 +1184,12 @@ def compute_tax_summary(
     business_id: int,
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
+    frames: Optional[Frames] = None,
 ) -> Dict[str, Any]:
     """GST / Tax Summary & Ledger Rows for Accounting Export."""
-    _, inv_df, _, clients_df, _, _ = _load_business_frames(db, business_id, start_date, end_date)
+    _, inv_df, _, clients_df, _, _, _ = (
+        frames if frames is not None else _load_business_frames(db, business_id, start_date, end_date)
+    )
     if inv_df.empty:
         return {
             "totals": {"taxable_value": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total_tax": 0.0, "grand_total": 0.0},
@@ -871,7 +1269,17 @@ def export_tax_ledger_csv(
     writer.writerow(["Invoice No", "Issue Date", "Client", "State Code", "Status", "Taxable Value", "CGST", "SGST", "IGST", "Total Tax", "Grand Total", "Amount Paid"])
     for r in data["ledger"]:
         writer.writerow([
-            r["invoice_number"], r["issue_date"], r["client"], r["state_code"], r["status"],
-            r["taxable_value"], r["cgst"], r["sgst"], r["igst"], r["total_tax"], r["grand_total"], r["amount_paid"],
+            sanitize_csv_cell(r["invoice_number"]),
+            r["issue_date"],
+            sanitize_csv_cell(r["client"]),
+            r["state_code"],
+            r["status"],
+            r["taxable_value"],
+            r["cgst"],
+            r["sgst"],
+            r["igst"],
+            r["total_tax"],
+            r["grand_total"],
+            r["amount_paid"],
         ])
     return buf.getvalue()

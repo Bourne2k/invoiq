@@ -2,6 +2,7 @@ import json
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
+from ..analytics.cache import bump_business_cache
 from ..auth import get_current_user
 from ..business_configs import (
     BUSINESS_CONFIGS,
@@ -82,6 +83,7 @@ def create_business(
     ))
     db.commit()
     db.refresh(biz)
+    bump_business_cache(biz.id)
     return biz
 
 
@@ -119,6 +121,7 @@ def update_business(
         setattr(biz, k, v)
     db.commit()
     db.refresh(biz)
+    bump_business_cache(biz.id)
     return biz
 
 

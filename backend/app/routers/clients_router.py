@@ -5,7 +5,9 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
+from ..analytics.cache import bump_business_cache
 from ..auth import get_current_user
+from ..business_configs import sanitize_csv_cell
 from ..database import get_db
 from ..models import AuditLog, BusinessProfile, Client, User
 from ..schemas import ClientCreate, ClientOut, ClientUpdate
@@ -58,6 +60,7 @@ def create_client(
     ))
     db.commit()
     db.refresh(client)
+    bump_business_cache(business_id)
     return client
 
 
@@ -77,6 +80,7 @@ def update_client(
         setattr(client, k, v)
     db.commit()
     db.refresh(client)
+    bump_business_cache(business_id)
     return client
 
 
@@ -97,6 +101,7 @@ def delete_client(
     except Exception:
         db.rollback()
         raise HTTPException(status_code=400, detail="Cannot delete client with existing invoices")
+    bump_business_cache(business_id)
     return {"status": "deleted"}
 
 
@@ -112,7 +117,7 @@ def export_clients_csv(
     w = csv.writer(buf)
     w.writerow(["name", "company_name", "email", "phone", "country", "state_code", "default_currency", "tax_id", "billing_address", "credit_limit"])
     for c in clients:
-        w.writerow([c.name, c.company_name, c.email, c.phone, c.country, c.state_code, c.default_currency, c.tax_id, c.billing_address, c.credit_limit])
+        w.writerow([sanitize_csv_cell(x) for x in [c.name, c.company_name, c.email, c.phone, c.country, c.state_code, c.default_currency, c.tax_id, c.billing_address, c.credit_limit]])
     return StreamingResponse(
         iter([buf.getvalue()]),
         media_type="text/csv",
@@ -150,4 +155,5 @@ async def import_clients_csv(
         ))
         created += 1
     db.commit()
+    bump_business_cache(business_id)
     return {"imported": created}
