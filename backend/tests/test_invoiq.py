@@ -478,3 +478,115 @@ def test_dashboard_bundle_pagination_gstin_checksum_and_recurring_toggle(client,
         assert g1["business_gstin_valid"] is True
         assert g1["counts"]["gstin_warnings"] == 0
 
+
+def test_workspace_delete_empty_growth_fx_qr_and_security_headers(client, auth_headers):
+    # 1. Security headers present on /api/health
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.headers.get("x-content-type-options") == "nosniff"
+    assert health.headers.get("x-frame-options") == "SAMEORIGIN"
+    assert "default-src 'self'" in health.headers.get("content-security-policy", "")
+
+    # 2. Password length validation on /api/auth/register
+    weak = client.post(
+        "/api/auth/register",
+        json={"name": "Short Pass User", "email": "shortpass@example.com", "password": "abc"},
+    )
+    assert weak.status_code == 400
+    assert "8 characters" in weak.json()["detail"]
+
+    # 3. Live FX rates endpoint returns INR base with USD > 0
+    fx = client.get("/api/businesses/fx-rates?base=INR")
+    assert fx.status_code == 200
+    fx_data = fx.json()
+    assert fx_data["base"] == "INR"
+    assert fx_data["rates"]["INR"] == 1.0
+    assert fx_data["rates"]["USD"] > 50.0
+    assert fx_data["source"] in ("frankfurter_ecb", "fallback")
+
+    # 4. Create brand-new empty workspace & verify Growth Hub shows no fake 58/100 score
+    create_res = client.post(
+        "/api/businesses",
+        headers=auth_headers,
+        json={
+            "name": "Temp QA Empty Studio",
+            "business_type": "freelancer_agency",
+            "currency": "INR",
+            "state_code": "24",
+            "upi_id": "tempqa@okicici",
+        },
+    )
+    assert create_res.status_code == 200
+    temp_bid = create_res.json()["id"]
+
+    gh_empty = client.get(f"/api/analytics/{temp_bid}/growth-hub", headers=auth_headers)
+    assert gh_empty.status_code == 200
+    gh_data = gh_empty.json()
+    assert gh_data["has_data"] is False
+    assert gh_data["health_scorecard"]["total_score"] is None
+    assert gh_data["health_scorecard"]["grade"] == "Awaiting Data"
+    assert gh_data["setup_status"]["invoices_count"] == 0
+
+    # 5. Live UPI QR preview PNG renders cleanly for empty workspace
+    qr = client.get(
+        f"/api/businesses/{temp_bid}/upi-qr-preview?amount=1499.50&invoice_number=INV-PREVIEW",
+        headers=auth_headers,
+    )
+    assert qr.status_code == 200
+    assert qr.headers["content-type"] == "image/png"
+    assert qr.content[:4] == b"\x89PNG"
+
+    # 6. Populate workspace with client + catalog + invoice + credit note + payment, then cascade delete
+    cl = client.post(
+        f"/api/businesses/{temp_bid}/clients",
+        headers=auth_headers,
+        json={"name": "QA Buyer", "company_name": "QA Corp", "state_code": "24"},
+    ).json()
+    cat = client.post(
+        f"/api/businesses/{temp_bid}/catalog",
+        headers=auth_headers,
+        json={"name": "QA Retainer", "hsn_sac_code": "998314", "unit_price": 1000.0, "unit_cost": 200.0, "tax_rate": 18.0},
+    ).json()
+    inv = client.post(
+        f"/api/businesses/{temp_bid}/invoices",
+        headers=auth_headers,
+        json={
+            "client_id": cl["id"],
+            "doc_type": "invoice",
+            "status": "sent",
+            "items": [{
+                "catalog_item_id": cat["id"],
+                "item_name": cat["name"],
+                "hsn_sac_code": cat["hsn_sac_code"],
+                "quantity": 1,
+                "unit_price": 1000.0,
+                "tax_rate": 18.0,
+            }],
+        },
+    ).json()
+    cn = client.post(
+        f"/api/businesses/{temp_bid}/invoices/{inv['id']}/credit-note",
+        headers=auth_headers,
+        json={
+            "credit_reason": "QA adjustment",
+            "restore_stock": False,
+            "items": [{"item_name": cat["name"], "quantity": 1, "unit_price": 100.0, "tax_rate": 18.0}],
+        },
+    )
+    assert cn.status_code == 200
+    pay = client.post(
+        f"/api/businesses/{temp_bid}/invoices/{inv['id']}/payments",
+        headers=auth_headers,
+        json={"amount": 500.0, "payment_method": "UPI", "reference_number": "QA-REF"},
+    )
+    assert pay.status_code == 200
+
+    del_res = client.delete(f"/api/businesses/{temp_bid}", headers=auth_headers)
+    assert del_res.status_code == 200
+    assert del_res.json()["status"] == "deleted"
+
+    # Confirm deleted workspace is gone from list
+    remaining_ids = [b["id"] for b in client.get("/api/businesses", headers=auth_headers).json()]
+    assert temp_bid not in remaining_ids
+
+

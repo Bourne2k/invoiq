@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertTriangle,
   CalendarClock,
+  FilePlus2,
   ShieldAlert,
   TrendingDown,
   Users,
@@ -38,6 +40,7 @@ import { BusinessProfile } from '../types';
 
 interface Props {
   business: BusinessProfile;
+  onNavigate?: (page: string) => void;
 }
 
 type TabId = 'growth' | 'cashflow' | 'rfm' | 'profitability' | 'gstr1';
@@ -67,7 +70,7 @@ function readInitialTab(): TabId {
   return 'growth';
 }
 
-export const AnalyticsPage: React.FC<Props> = ({ business }) => {
+export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
   const toast = useToast();
   const [tab, setTab] = useState<TabId>(readInitialTab);
   const [paretoMode, setParetoMode] = useState<'clients' | 'products'>('clients');
@@ -189,6 +192,36 @@ export const AnalyticsPage: React.FC<Props> = ({ business }) => {
       : rfm.clients.slice(0, 6)
     : [];
 
+  const renderEmptyState = (title: string, desc: string) => (
+    <div className="card p-8 md:p-10 text-center space-y-4">
+      <div className="w-12 h-12 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mx-auto border border-blue-100">
+        <FilePlus2 className="w-6 h-6" />
+      </div>
+      <div className="max-w-md mx-auto">
+        <h3 className="text-base font-bold text-slate-900">{title}</h3>
+        <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">{desc}</p>
+      </div>
+      {onNavigate && (
+        <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+          <button
+            type="button"
+            onClick={() => onNavigate('builder')}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm"
+          >
+            <FilePlus2 className="w-3.5 h-3.5" /> Create First Invoice
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('clients')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+          >
+            <Users className="w-3.5 h-3.5" /> Add Client
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div className="p-4 md:p-6 space-y-5 max-w-[1440px] mx-auto">
       <div className="flex flex-col gap-3">
@@ -199,11 +232,11 @@ export const AnalyticsPage: React.FC<Props> = ({ business }) => {
           </p>
         </div>
 
-        {/* Single-row scrollable accessible tablist with underline indicator */}
+        {/* Single-row scrollable accessible tablist with animated underline indicator */}
         <div
           role="tablist"
           aria-label="Analytics sections"
-          className="flex items-center gap-1 border-b border-slate-200 overflow-x-auto no-scrollbar"
+          className="flex items-center gap-1 border-b border-slate-200/90 overflow-x-auto no-scrollbar"
         >
           {TABS.map((t) => {
             const selected = tab === t.id;
@@ -215,11 +248,18 @@ export const AnalyticsPage: React.FC<Props> = ({ business }) => {
                 aria-selected={selected}
                 key={t.id}
                 onClick={() => selectTab(t.id)}
-                className={`iq-tab shrink-0 px-3.5 py-2.5 text-xs font-semibold transition ${
+                className={`iq-tab relative shrink-0 px-3.5 py-2.5 text-xs font-semibold transition-colors ${
                   selected ? 'text-blue-700' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
                 {t.label}
+                {selected && (
+                  <motion.span
+                    layoutId="analytics-tab-underline"
+                    transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+                    className="absolute left-0 right-0 bottom-0 h-0.5 rounded-t bg-blue-600"
+                  />
+                )}
               </button>
             );
           })}
@@ -235,11 +275,20 @@ export const AnalyticsPage: React.FC<Props> = ({ business }) => {
             (tab === 'profitability' && (!profitability || !cashflowDeep)) ||
             (tab === 'gstr1' && !gstr1)) && <AnalyticsSkeleton />}
 
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={`${business.id}-${tab}`}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
+          >
         {/* TAB 1: GROWTH & ASPIRATIONS HUB */}
         {tab === 'growth' && growthHub && (
           <GrowthHubTab
             business={business}
             data={growthHub}
+            onNavigate={onNavigate}
             onGoalsSaved={() => {
               loadTab('growth', { force: true });
               toast.success('Business goals updated.');
@@ -249,6 +298,12 @@ export const AnalyticsPage: React.FC<Props> = ({ business }) => {
 
         {/* TAB 2: CASH FLOW, 13-WEEK ROLLING FORECAST & PROFIT-VS-CASH GAP */}
         {tab === 'cashflow' && cashflow && cashflowDeep && (
+          cashflowDeep.profit_vs_cash.length === 0 && cashflow.client_reliability.length === 0 ? (
+            renderEmptyState(
+              'No Cash Flow History Yet',
+              'Once you issue invoices and record payments, InvoIQ projects your 13-week rolling inflows, aging buckets, profit-vs-cash gap, and per-client payment reliability scores.'
+            )
+          ) : (
           <div className="space-y-5">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               <div className="card p-5">
@@ -388,10 +443,17 @@ export const AnalyticsPage: React.FC<Props> = ({ business }) => {
               </div>
             )}
           </div>
+          )
         )}
 
         {/* TAB 3: RFM QUINTILE SCORING & PARETO */}
         {tab === 'rfm' && rfm && pareto && (
+          rfm.clients.length === 0 ? (
+            renderEmptyState(
+              'No Clients Scored Yet',
+              'Issue your first invoice to unlock Recency-Frequency-Monetary (RFM) quintile scoring, Pareto 80/20 distribution curves, and client concentration risk checks.'
+            )
+          ) : (
           <div className="space-y-5">
             <div
               className={`p-4 rounded-xl border flex flex-wrap items-center justify-between gap-4 ${
@@ -562,10 +624,17 @@ export const AnalyticsPage: React.FC<Props> = ({ business }) => {
               </div>
             </div>
           </div>
+          )
         )}
 
         {/* TAB 4: PROFITABILITY, ITEM MARGINS & OPERATIONAL ALERTS */}
         {tab === 'profitability' && profitability && cashflowDeep && (
+          profitability.by_category.length === 0 && (!profitability.by_item || profitability.by_item.length === 0) ? (
+            renderEmptyState(
+              'No Margin Data Yet',
+              'Create invoices with catalog items (including unit COGS) to analyze gross profit by category, discount erosion, low-margin SKUs, and operational anomaly alerts.'
+            )
+          ) : (
           <div className="space-y-5">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 tabular-nums">
               <div className="card p-4">
@@ -691,6 +760,7 @@ export const AnalyticsPage: React.FC<Props> = ({ business }) => {
               </div>
             )}
           </div>
+          )
         )}
 
         {/* TAB 5: CA-READY GSTR-1 & TABLE 12 HSN PACK */}
@@ -706,6 +776,8 @@ export const AnalyticsPage: React.FC<Props> = ({ business }) => {
             }}
           />
         )}
+          </motion.div>
+        </AnimatePresence>
       </div>
     </div>
   );

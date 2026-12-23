@@ -75,7 +75,7 @@ app.add_middleware(
 
 
 @app.middleware("http")
-async def add_cache_headers(request: Request, call_next):
+async def add_cache_and_security_headers(request: Request, call_next):
     response = await call_next(request)
     path = request.url.path
     if path.startswith("/assets/") and response.status_code == 200:
@@ -83,6 +83,21 @@ async def add_cache_headers(request: Request, call_next):
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     elif path.startswith("/icons/") and response.status_code == 200:
         response.headers["Cache-Control"] = "public, max-age=86400"
+
+    # Baseline HTTP security headers (keeps Swagger UI, blob PDF iframes, and Service Worker working)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if not path.startswith(("/docs", "/redoc")):
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+            "frame-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'self'",
+        )
+    if request.headers.get("x-forwarded-proto") == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 app.include_router(auth_router.router)

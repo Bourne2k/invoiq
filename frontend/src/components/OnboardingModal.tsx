@@ -138,11 +138,13 @@ export const OnboardingModal: React.FC<Props> = ({ configs, states, onClose, onC
                 onChange={(e) => setStateCode(e.target.value)}
                 className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
               >
-                {Object.entries(states).map(([code, label]) => (
-                  <option key={code} value={code}>
-                    {code} — {label}
-                  </option>
-                ))}
+                {Object.entries(states)
+                  .filter(([code]) => code !== '96')
+                  .map(([code, label]) => (
+                    <option key={code} value={code}>
+                      {code} — {label}
+                    </option>
+                  ))}
               </select>
             </div>
             <div>

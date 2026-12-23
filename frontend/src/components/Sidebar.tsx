@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
 import {
   BarChart3,
   BrainCircuit,
@@ -106,7 +107,7 @@ export const Sidebar: React.FC<Props> = ({
   };
 
   const renderInner = (isMobileDrawer: boolean) => (
-    <div className="w-64 bg-slate-900 text-slate-100 flex flex-col h-full border-r border-slate-800">
+    <div className="w-64 bg-slate-950 text-slate-100 flex flex-col h-full border-r border-slate-800/80 shadow-xl shadow-slate-950/10">
       <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-2">
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-blue-500 to-teal-400 flex items-center justify-center font-bold text-white shadow shrink-0">
@@ -199,16 +200,27 @@ export const Sidebar: React.FC<Props> = ({
               key={item.id}
               onClick={() => navigateAndClose(item.id)}
               aria-current={active ? 'page' : undefined}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition ${
-                active ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              className={`relative w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                active ? 'text-white' : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
               }`}
             >
-              <span className="flex items-center gap-2.5">
+              {active && (
+                <motion.span
+                  layoutId={isMobileDrawer ? 'sidebar-active-pill-mobile' : 'sidebar-active-pill-desktop'}
+                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                  className="absolute inset-0 rounded-lg bg-gradient-to-r from-blue-600 to-blue-500 shadow-md shadow-blue-950/40"
+                />
+              )}
+              <span className="relative z-10 flex items-center gap-2.5">
                 <Icon className="w-4 h-4 shrink-0" />
                 {item.label}
               </span>
               {item.badge && (
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300 border border-teal-500/30">
+                <span className={`relative z-10 text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                  active
+                    ? 'bg-white/20 text-white border-white/30'
+                    : 'bg-teal-500/20 text-teal-300 border-teal-500/30'
+                }`}>
                   {item.badge}
                 </span>
               )}

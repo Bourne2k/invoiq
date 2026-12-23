@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Globe, Plus, Save, Settings, Trash2, X } from 'lucide-react';
+import { Download, Globe, Plus, RefreshCw, Save, Settings, Trash2, X } from 'lucide-react';
 import { apiFetch, downloadWithAuth } from '../api';
 import { InvoicePreview } from '../components/InvoicePreview';
 import { useToast } from '../components/ui/Toast';
@@ -64,6 +64,31 @@ export const InvoiceBuilderPage: React.FC<Props> = ({
   const [saving, setSaving] = useState(false);
   const [savedInvoice, setSavedInvoice] = useState<Invoice | null>(null);
   const [error, setError] = useState('');
+  const [fxInfo, setFxInfo] = useState<{ rates: Record<string, number>; date: string; source: string } | null>(null);
+  const [loadingFx, setLoadingFx] = useState(false);
+
+  const loadFxRates = async (refresh = false) => {
+    setLoadingFx(true);
+    try {
+      const res = await apiFetch<{ rates: Record<string, number>; date: string; source: string }>(
+        `/api/businesses/fx-rates?base=${business.currency || 'INR'}${refresh ? '&refresh=true' : ''}`,
+        { skipCache: refresh }
+      );
+      setFxInfo(res);
+      if (refresh && res.source === 'frankfurter_ecb') {
+        toast.success(`Live ECB exchange rates updated (${res.date}).`);
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      setLoadingFx(false);
+    }
+  };
+
+  useEffect(() => {
+    loadFxRates(false);
+  }, [business.currency]);
 
   useEffect(() => {
     setSavedInvoice(null);
@@ -180,7 +205,7 @@ export const InvoiceBuilderPage: React.FC<Props> = ({
       setSupplyType('export_lut');
       const targetCurr = (cl.default_currency || 'USD').toUpperCase();
       setCurrency(targetCurr);
-      setExchangeRate(currencies[targetCurr]?.default_rate || 84.5);
+      setExchangeRate(fxInfo?.rates?.[targetCurr] || currencies[targetCurr]?.default_rate || 92.8);
     } else {
       setSupplyType('domestic');
       setCurrency(business.currency || 'INR');
@@ -193,7 +218,7 @@ export const InvoiceBuilderPage: React.FC<Props> = ({
     if (newCurr === (business.currency || 'INR')) {
       setExchangeRate(1.0);
     } else {
-      setExchangeRate(currencies[newCurr]?.default_rate || 84.5);
+      setExchangeRate(fxInfo?.rates?.[newCurr] || currencies[newCurr]?.default_rate || 92.8);
     }
   };
 
@@ -419,8 +444,25 @@ export const InvoiceBuilderPage: React.FC<Props> = ({
 
           {/* Tax / Export Mode & Multi-Currency Strip */}
           <div className="p-3.5 rounded-xl bg-teal-50/70 border border-teal-200 space-y-2.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-teal-900">
-              <Globe className="w-3.5 h-3.5" /> Tax Supply Mode &amp; Foreign Currency
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-teal-900">
+                <Globe className="w-3.5 h-3.5" /> Tax Supply Mode &amp; Foreign Currency
+              </div>
+              <button
+                type="button"
+                disabled={loadingFx}
+                onClick={async () => {
+                  const res = await loadFxRates(true);
+                  if (res?.rates && currency !== (business.currency || 'INR') && res.rates[currency]) {
+                    setExchangeRate(res.rates[currency]);
+                  }
+                }}
+                className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white border border-teal-200 text-teal-800 hover:bg-teal-100 disabled:opacity-60"
+                title="Refresh live exchange rates from European Central Bank (Frankfurter API)"
+              >
+                <RefreshCw className={`w-3 h-3 ${loadingFx ? 'animate-spin' : ''}`} />
+                {fxInfo?.source === 'frankfurter_ecb' ? `Live ECB (${fxInfo.date})` : 'Refresh FX'}
+              </button>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
               <div className="md:col-span-1">
@@ -465,6 +507,18 @@ export const InvoiceBuilderPage: React.FC<Props> = ({
                 />
               </div>
             </div>
+            {currency !== (business.currency || 'INR').toUpperCase() && supplyType === 'domestic' && (
+              <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                <span>Foreign currency selected with <b>Domestic GST</b>. Export of services/goods under LUT is 0% GST.</span>
+                <button
+                  type="button"
+                  onClick={() => setSupplyType('export_lut')}
+                  className="px-2 py-0.5 rounded bg-amber-600 text-white font-semibold hover:bg-amber-700"
+                >
+                  Switch to Export LUT (0%)
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Dynamic Archetype Header Fields */}

@@ -1,15 +1,20 @@
 import React, { useState } from 'react';
+import { motion } from 'framer-motion';
 import {
+  ArrowRight,
   Award,
   CheckCircle2,
   Edit3,
+  FilePlus2,
   Filter,
   Globe,
+  Package,
   Save,
   Sliders,
   Sparkles,
   Target,
   TrendingUp,
+  Users,
 } from 'lucide-react';
 import { apiFetch, formatINR, formatWholeCurrency } from '../api';
 import { useToast } from './ui/Toast';
@@ -19,9 +24,10 @@ interface Props {
   business: BusinessProfile;
   data: any;
   onGoalsSaved: () => void;
+  onNavigate?: (page: string) => void;
 }
 
-export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved }) => {
+export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved, onNavigate }) => {
   const toast = useToast();
   const [editingGoals, setEditingGoals] = useState(false);
   const [mTarget, setMTarget] = useState(String(data.goals.monthly_revenue_target));
@@ -86,7 +92,9 @@ export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved }) 
     }
   };
 
-  const score = data.health_scorecard.total_score;
+  const hasData = data.has_data !== false && data.health_scorecard?.total_score != null;
+  const setup = data.setup_status || { clients_count: 0, catalog_count: 0, invoices_count: 0 };
+  const score = data.health_scorecard?.total_score ?? 0;
   const scoreColor =
     score >= 82 ? 'text-emerald-600' : score >= 68 ? 'text-blue-600' : score >= 52 ? 'text-amber-600' : 'text-red-600';
 
@@ -97,6 +105,98 @@ export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved }) 
       : conf.tier === 'Moderate'
       ? 'bg-blue-50 border-blue-200 text-blue-900'
       : 'bg-amber-50 border-amber-200 text-amber-900';
+
+  if (!hasData) {
+    const steps = [
+      {
+        done: setup.clients_count > 0,
+        title: 'Add your first client',
+        desc: 'Domestic GST or foreign export client (USD/EUR/GBP).',
+        cta: 'Go to Clients',
+        page: 'clients',
+        icon: Users,
+      },
+      {
+        done: setup.catalog_count > 0,
+        title: 'Add products or services',
+        desc: 'Include COGS so margin & discount analytics work automatically.',
+        cta: 'Go to Catalog',
+        page: 'catalog',
+        icon: Package,
+      },
+      {
+        done: setup.invoices_count > 0,
+        title: 'Create your first invoice',
+        desc: 'Unlocks Health Scorecard, Forecast, RFM, Cash Flow & GSTR-1.',
+        cta: 'Open Builder',
+        page: 'builder',
+        icon: FilePlus2,
+      },
+    ];
+    const completedCount = steps.filter((s) => s.done).length;
+    return (
+      <div className="space-y-5">
+        <div className="card p-6 md:p-8 bg-gradient-to-br from-white via-blue-50/40 to-teal-50/40">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="max-w-xl">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-100 text-blue-800 text-[11px] font-bold">
+                <Sparkles className="w-3.5 h-3.5" /> Brand-New Workspace
+              </span>
+              <h3 className="text-xl font-bold text-slate-900 mt-3">
+                Welcome to {business.name} — Let&apos;s activate your analytics
+              </h3>
+              <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                No invoices have been finalized yet, so your Business Health Score, revenue forecast, and growth levers are paused instead of showing placeholder zeros. Complete the 3 quick steps below to bring everything to life.
+              </p>
+            </div>
+            <div className="px-4 py-3 rounded-2xl bg-slate-900 text-white text-center shrink-0 min-w-[110px]">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400 font-bold">Setup</div>
+              <div className="text-2xl font-black mt-0.5 tabular-nums">{completedCount}/3</div>
+              <div className="text-[10px] text-teal-300 font-semibold">Complete</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-6">
+            {steps.map((st, idx) => {
+              const Icon = st.icon;
+              return (
+                <div
+                  key={st.title}
+                  className={`p-4 rounded-xl border transition flex flex-col justify-between gap-3 ${
+                    st.done ? 'bg-emerald-50/70 border-emerald-200' : 'bg-white border-slate-200 hover:border-blue-300'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${st.done ? 'bg-emerald-600 text-white' : 'bg-blue-50 text-blue-700'}`}>
+                        {st.done ? <CheckCircle2 className="w-4 h-4" /> : <Icon className="w-4 h-4" />}
+                      </div>
+                      <span className="text-[10px] font-bold uppercase text-slate-400">Step {idx + 1}</span>
+                    </div>
+                    <div className="font-bold text-sm text-slate-900">{st.title}</div>
+                    <p className="text-[11px] text-slate-500 mt-1">{st.desc}</p>
+                  </div>
+                  {onNavigate && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(st.page)}
+                      className={`inline-flex items-center justify-center gap-1.5 w-full py-2 rounded-lg text-xs font-semibold transition ${
+                        st.done
+                          ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
+                          : 'bg-slate-900 text-white hover:bg-slate-800'
+                      }`}
+                    >
+                      {st.done ? 'View' : st.cta} <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -131,9 +231,11 @@ export const GrowthHubTab: React.FC<Props> = ({ business, data, onGoalsSaved }) 
                       </span>
                     </div>
                     <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
-                      <div
+                      <motion.div
+                        initial={{ width: 0 }}
+                        animate={{ width: `${pct}%` }}
+                        transition={{ duration: 0.55, ease: 'easeOut' }}
                         className={`h-full rounded-full ${pct >= 75 ? 'bg-emerald-500' : pct >= 55 ? 'bg-blue-500' : 'bg-amber-500'}`}
-                        style={{ width: `${pct}%` }}
                       />
                     </div>
                   </div>

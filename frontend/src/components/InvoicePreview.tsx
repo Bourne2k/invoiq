@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Globe, Landmark, QrCode } from 'lucide-react';
-import { formatINR } from '../api';
+import { fetchBlobUrl, formatINR } from '../api';
 import { BusinessConfigSpec, BusinessProfile, Client, InvoiceItem } from '../types';
 
 interface Props {
@@ -95,6 +95,38 @@ export const InvoicePreview: React.FC<Props> = ({
   const curr = (currency || business.currency || 'INR').toUpperCase();
   const hasRealUpi = Boolean(business.upi_id && business.upi_id.includes('@')) && curr === 'INR';
 
+  // Fetch a real scannable NPCI UPI QR PNG (debounced) so the live preview matches the PDF
+  const [qrUrl, setQrUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!hasRealUpi || docType === 'credit_note') {
+      setQrUrl(null);
+      return;
+    }
+    let cancelled = false;
+    let activeBlob: string | null = null;
+    const timer = setTimeout(() => {
+      const amt = business.upi_qr_lock_amount !== false ? Math.max(0, Number(grandTotal.toFixed(2))) : 0;
+      const invTag = encodeURIComponent(invoiceNumber || 'PREVIEW');
+      fetchBlobUrl(`/api/businesses/${business.id}/upi-qr-preview?amount=${amt}&invoice_number=${invTag}`)
+        .then((url) => {
+          if (cancelled) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          activeBlob = url;
+          setQrUrl(url);
+        })
+        .catch(() => {
+          if (!cancelled) setQrUrl(null);
+        });
+    }, 280);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      if (activeBlob) URL.revokeObjectURL(activeBlob);
+    };
+  }, [hasRealUpi, docType, business.id, business.upi_id, business.upi_qr_lock_amount, grandTotal.toFixed(2), invoiceNumber]);
+
   const supplyBadge =
     supplyType === 'export_lut'
       ? 'Export under LUT (0% GST Zero-Rated)'
@@ -137,10 +169,14 @@ export const InvoicePreview: React.FC<Props> = ({
         </div>
         {hasRealUpi && (
           <div className="pt-3 flex flex-col items-center text-center">
-            <div className="p-2 border border-slate-300 rounded bg-slate-50">
-              <QrCode className="w-16 h-16 text-slate-800" />
+            <div className="p-1.5 border border-slate-300 rounded bg-white">
+              {qrUrl ? (
+                <img src={qrUrl} alt={`UPI QR for ${business.upi_id}`} className="w-20 h-20 object-contain" />
+              ) : (
+                <QrCode className="w-16 h-16 text-slate-300 animate-pulse" />
+              )}
             </div>
-            <div className="text-[10px] text-slate-600 mt-1.5">Scan UPI QR ({business.upi_id})</div>
+            <div className="text-[10px] text-slate-600 mt-1.5">Scan real UPI QR ({business.upi_id})</div>
           </div>
         )}
       </div>
@@ -260,29 +296,36 @@ export const InvoicePreview: React.FC<Props> = ({
       </div>
 
       {/* Bottom Totals & Real UPI QR or Wire Details */}
-      <div className="px-6 pb-5 grid grid-cols-12 gap-4 items-start">
-        <div className="col-span-6">
+      <div className="px-6 pb-5 grid grid-cols-12 gap-3 items-start">
+        <div className="col-span-7 min-w-0">
           {hasRealUpi ? (
-            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center gap-3">
-              <div className="p-1.5 bg-white rounded border border-slate-200">
-                <QrCode className="w-12 h-12 text-slate-800" />
+            <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center gap-2.5 overflow-hidden">
+              <div className="p-1 bg-white rounded border border-slate-200 shrink-0">
+                {qrUrl ? (
+                  <img src={qrUrl} alt={`UPI QR for ${business.upi_id}`} className="w-14 h-14 object-contain" />
+                ) : (
+                  <QrCode className="w-14 h-14 text-slate-300 animate-pulse" />
+                )}
               </div>
-              <div>
-                <div className="font-bold text-slate-800 text-[11px]">UPI Instant Pay QR</div>
-                <div className="text-[10px] font-mono text-blue-700">{business.upi_id}</div>
-                <div className="text-[10px] text-slate-500">
-                  {business.upi_qr_lock_amount !== false ? 'Exact balance pre-filled in PDF' : 'Open amount in UPI app'}
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="font-bold text-slate-800 text-[11px] flex flex-wrap items-center gap-1 leading-tight">
+                  <span>UPI Instant Pay</span>
+                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-bold uppercase shrink-0">Live</span>
+                </div>
+                <div className="text-[10px] font-mono text-blue-700 break-all leading-snug">{business.upi_id}</div>
+                <div className="text-[10px] text-slate-500 leading-tight">
+                  {business.upi_qr_lock_amount !== false ? 'Exact amount pre-filled' : 'Open amount in UPI app'}
                 </div>
               </div>
             </div>
           ) : business.bank_details ? (
-            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-start gap-2.5">
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-start gap-2.5 min-w-0 overflow-hidden">
               <Landmark className="w-5 h-5 text-slate-600 shrink-0 mt-0.5" />
-              <div>
+              <div className="min-w-0 flex-1">
                 <div className="font-bold text-slate-800 text-[11px]">
                   {curr !== 'INR' ? 'International Wire / SWIFT Details' : 'Bank Transfer Details'}
                 </div>
-                <div className="text-[10px] text-slate-600 mt-0.5 leading-relaxed">{business.bank_details}</div>
+                <div className="text-[10px] text-slate-600 mt-0.5 leading-relaxed break-words">{business.bank_details}</div>
               </div>
             </div>
           ) : (
@@ -294,7 +337,7 @@ export const InvoicePreview: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="col-span-6 space-y-1 text-[11px]">
+        <div className="col-span-5 min-w-0 space-y-1 text-[11px] tabular-nums">
           <div className="flex justify-between"><span className="text-slate-500">Subtotal</span><span>{formatINR(subtotal, curr)}</span></div>
           {discountTotal > 0 && (
             <div className="flex justify-between text-emerald-700"><span>Discounts</span><span>-{formatINR(discountTotal, curr)}</span></div>

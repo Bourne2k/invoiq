@@ -5,16 +5,44 @@
 @layer base {
   body {
     font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    @apply bg-slate-50 text-slate-900 antialiased;
+    @apply text-slate-900 antialiased;
+    background-color: #f4f7fb;
   }
 }
 
+/* Subtle architectural mesh + micro-dot app canvas (Linear / Stripe inspired) */
+.iq-canvas {
+  background-color: #f4f7fb;
+  background-image:
+    radial-gradient(at 8% 0%, rgba(37, 99, 235, 0.08) 0px, transparent 42%),
+    radial-gradient(at 92% 4%, rgba(20, 184, 166, 0.08) 0px, transparent 38%),
+    radial-gradient(at 50% 100%, rgba(99, 102, 241, 0.05) 0px, transparent 45%),
+    radial-gradient(rgba(148, 163, 184, 0.22) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
+  background-attachment: fixed;
+}
+
+.iq-auth-bg {
+  background-color: #0b1220;
+  background-image:
+    radial-gradient(at 15% 15%, rgba(37, 99, 235, 0.28) 0px, transparent 45%),
+    radial-gradient(at 85% 20%, rgba(20, 184, 166, 0.22) 0px, transparent 45%),
+    radial-gradient(at 50% 95%, rgba(99, 102, 241, 0.16) 0px, transparent 50%),
+    linear-gradient(rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 40px 40px, 40px 40px;
+}
+
 .card {
-  @apply bg-white rounded-xl border border-slate-200/80 shadow-sm;
+  @apply bg-white/95 backdrop-blur-sm rounded-2xl border border-slate-200/80;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 16px -6px rgba(15, 23, 42, 0.06);
 }
 
 .card-hover {
-  @apply card transition-shadow duration-150 hover:shadow-md hover:border-slate-300/80;
+  @apply card transition-all duration-200 hover:-translate-y-0.5 hover:border-slate-300/90;
+  &:hover {
+    box-shadow: 0 4px 10px -2px rgba(15, 23, 42, 0.06), 0 12px 28px -8px rgba(15, 23, 42, 0.1);
+  }
 }
 
 .tabular-nums {
@@ -50,8 +78,8 @@ dialog.iq-dialog:modal {
 }
 
 dialog.iq-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.55);
-  backdrop-filter: blur(4px);
+  background: rgba(15, 23, 42, 0.58);
+  backdrop-filter: blur(5px);
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -74,29 +102,21 @@ dialog.iq-drawer:modal {
 }
 
 dialog.iq-drawer::backdrop {
-  background: rgba(15, 23, 42, 0.55);
-  backdrop-filter: blur(2px);
+  background: rgba(15, 23, 42, 0.58);
+  backdrop-filter: blur(3px);
   overflow: hidden;
   overscroll-behavior: contain;
 }
 
-/* Accessible single-row tab underline (shape indicator, not color alone) */
+/* Single-row accessible tab button */
 .iq-tab {
   position: relative;
   white-space: nowrap;
 }
 
-.iq-tab[aria-selected='true']::after {
-  content: '';
-  position: absolute;
-  inset: auto 0.5rem 0 0.5rem;
-  border-block-end: 2.5px solid #2563EB;
-  border-radius: 2px;
-}
-
 /* Subtle skeleton shimmer */
 .skeleton {
-  background: linear-gradient(90deg, #f1f5f9 25%, #e2e8f0 50%, #f1f5f9 75%);
+  background: linear-gradient(90deg, #eef2f7 25%, #e2e8f0 50%, #eef2f7 75%);
   background-size: 200% 100%;
   border-radius: 0.5rem;
 }
@@ -116,7 +136,6 @@ dialog.iq-drawer::backdrop {
   }
 }
 
-/* Hide scrollbars cleanly inside horizontal tab scrollers */
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }

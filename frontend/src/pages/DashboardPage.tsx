@@ -1,14 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { motion } from 'framer-motion';
 import {
   AlertTriangle,
   ArrowUpRight,
   Clock,
   DollarSign,
   Download,
+  FilePlus2,
   Lightbulb,
+  Package,
   Percent,
   Sparkles,
   TrendingUp,
+  Users,
 } from 'lucide-react';
 import {
   Area,
@@ -303,12 +307,93 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
         </div>
       </div>
 
+      {/* Empty Workspace Launchpad */}
+      {overview.invoice_count === 0 ? (
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.25 }}
+          className="card p-8 md:p-10 space-y-6"
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="max-w-xl">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 border border-blue-100">
+                <Sparkles className="w-3.5 h-3.5" /> Ready to Launch
+              </span>
+              <h2 className="text-xl font-bold text-slate-900 mt-3">
+                Welcome to {business.name}
+              </h2>
+              <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
+                This workspace has no invoices yet. Once you issue your first invoice, KPI cards, the 3-month ML forecast, RFM scoring, cash-flow alerts, and GSTR-1 reports will populate automatically.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('builder')}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-sm shrink-0"
+            >
+              <FilePlus2 className="w-4 h-4" /> Create First Invoice
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+            {[
+              {
+                title: '1. Add Clients',
+                desc: 'Save domestic GST or foreign export clients (USD, EUR, GBP, AED).',
+                page: 'clients',
+                icon: Users,
+                tint: 'bg-blue-50 text-blue-600 border-blue-100',
+              },
+              {
+                title: '2. Build Catalog',
+                desc: 'Set unit prices, COGS for margin tracking, HSN/SAC codes, and stock.',
+                page: 'catalog',
+                icon: Package,
+                tint: 'bg-teal-50 text-teal-600 border-teal-100',
+              },
+              {
+                title: '3. Issue First Invoice',
+                desc: 'Live scannable UPI QR, ECB FX rates, GST splits, and PDF export.',
+                page: 'builder',
+                icon: FilePlus2,
+                tint: 'bg-emerald-50 text-emerald-600 border-emerald-100',
+              },
+            ].map((step) => {
+              const Icon = step.icon;
+              return (
+                <button
+                  type="button"
+                  key={step.title}
+                  onClick={() => onNavigate(step.page)}
+                  className="text-left p-4 rounded-xl bg-slate-50/80 hover:bg-white border border-slate-200/80 hover:border-blue-300 hover:shadow-sm transition group"
+                >
+                  <div className={`w-9 h-9 rounded-lg border flex items-center justify-center ${step.tint}`}>
+                    <Icon className="w-4 h-4" />
+                  </div>
+                  <div className="font-bold text-sm text-slate-900 mt-3 flex items-center justify-between">
+                    {step.title}
+                    <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-blue-600 transition" />
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1 leading-relaxed">{step.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+        </motion.div>
+      ) : (
+      <>
       {/* Primary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        {kpiCards.map((k) => {
+        {kpiCards.map((k, idx) => {
           const Icon = k.icon;
           return (
-            <div key={k.label} className="card-hover p-5">
+            <motion.div
+              key={k.label}
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ delay: idx * 0.045, duration: 0.24, ease: 'easeOut' }}
+              className="card-hover p-5"
+            >
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">{k.label}</span>
                 <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${k.accent}`}>
@@ -317,7 +402,7 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
               </div>
               <div className="text-2xl font-bold text-slate-900 mt-2 tabular-nums">{k.value}</div>
               <div className="text-xs text-slate-500 mt-1 tabular-nums">{k.sub}</div>
-            </div>
+            </motion.div>
           );
         })}
       </div>
@@ -575,6 +660,8 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
           </div>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 };

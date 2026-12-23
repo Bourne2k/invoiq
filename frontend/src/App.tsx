@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import { apiFetch, clearToken, getToken, setOnUnauthorized } from './api';
 import { Sidebar } from './components/Sidebar';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
@@ -105,16 +106,20 @@ function AppShell() {
     return () => clearTimeout(slowTimer);
   }, []);
 
-  const handleSelectBusiness = (b: BusinessProfile) => {
+  const handleSelectBusiness = (b: BusinessProfile | null) => {
     setEditingInvoice(null);
     setActiveBusiness(b);
-    localStorage.setItem('invoiq_active_biz', String(b.id));
+    if (b) {
+      localStorage.setItem('invoiq_active_biz', String(b.id));
+    } else {
+      localStorage.removeItem('invoiq_active_biz');
+    }
   };
 
   if (checkingAuth) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 gap-3 p-6 text-center">
-        <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-blue-600 to-teal-500 flex items-center justify-center font-bold text-white shadow-md animate-pulse">
+      <div className="min-h-screen flex flex-col items-center justify-center iq-canvas gap-3 p-6 text-center">
+        <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-blue-600 to-teal-500 flex items-center justify-center font-bold text-white shadow-lg animate-pulse">
           IQ
         </div>
         <div className="text-sm font-semibold text-slate-700">Starting InvoIQ…</div>
@@ -129,7 +134,7 @@ function AppShell() {
 
   if (!user) {
     return (
-      <Suspense fallback={<div className="min-h-screen flex items-center justify-center bg-slate-900 text-slate-300 text-sm">Loading InvoIQ…</div>}>
+      <Suspense fallback={<div className="min-h-screen flex items-center justify-center iq-auth-bg text-slate-300 text-sm">Loading InvoIQ…</div>}>
         <LoginPage
           onAuthenticated={(u) => {
             setUser(u);
@@ -165,20 +170,20 @@ function AppShell() {
     };
 
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row bg-slate-50 text-slate-900">
+    <div className="min-h-screen flex flex-col lg:flex-row iq-canvas text-slate-900">
       <Sidebar
         activePage={activePage}
         onNavigate={navigate}
         businesses={businesses}
         activeBusiness={activeBusiness}
-        onSelectBusiness={handleSelectBusiness}
+        onSelectBusiness={(b) => handleSelectBusiness(b)}
         onOpenOnboarding={() => setShowOnboarding(true)}
         onOpenSettings={() => setShowSettings(true)}
         user={user}
         onLogout={() => {
           clearToken();
           setUser(null);
-          setActiveBusiness(null);
+          handleSelectBusiness(null);
         }}
       />
 
@@ -186,40 +191,48 @@ function AppShell() {
         <ErrorBoundary>
           <Suspense fallback={<DashboardSkeleton />}>
             {activeBusiness ? (
-              <>
-                {activePage === 'dashboard' && <DashboardPage business={activeBusiness} onNavigate={navigate} />}
-                {activePage === 'analytics' && <AnalyticsPage business={activeBusiness} />}
-                {activePage === 'builder' && (
-                  <InvoiceBuilderPage
-                    business={activeBusiness}
-                    config={activeConfig}
-                    currencies={currencies}
-                    editingInvoice={editingInvoice}
-                    onClearEdit={() => setEditingInvoice(null)}
-                    onOpenSettings={() => setShowSettings(true)}
-                    onSaved={() => {}}
-                  />
-                )}
-                {activePage === 'invoices' && (
-                  <InvoicesListPage
-                    business={activeBusiness}
-                    onNavigate={navigate}
-                    onEditInvoice={(inv) => {
-                      setEditingInvoice(inv);
-                      setActivePage('builder');
-                      window.location.hash = '#builder';
-                    }}
-                  />
-                )}
-                {activePage === 'clients' && (
-                  <ClientsPage business={activeBusiness} states={states} currencies={currencies} />
-                )}
-                {activePage === 'catalog' && <CatalogPage business={activeBusiness} />}
-                {activePage === 'recurring' && <RecurringPage business={activeBusiness} />}
-              </>
+              <AnimatePresence mode="wait">
+                <motion.div
+                  key={`${activeBusiness.id}-${activePage}`}
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.18, ease: 'easeOut' }}
+                >
+                  {activePage === 'dashboard' && <DashboardPage business={activeBusiness} onNavigate={navigate} />}
+                  {activePage === 'analytics' && <AnalyticsPage business={activeBusiness} onNavigate={navigate} />}
+                  {activePage === 'builder' && (
+                    <InvoiceBuilderPage
+                      business={activeBusiness}
+                      config={activeConfig}
+                      currencies={currencies}
+                      editingInvoice={editingInvoice}
+                      onClearEdit={() => setEditingInvoice(null)}
+                      onOpenSettings={() => setShowSettings(true)}
+                      onSaved={() => {}}
+                    />
+                  )}
+                  {activePage === 'invoices' && (
+                    <InvoicesListPage
+                      business={activeBusiness}
+                      onNavigate={navigate}
+                      onEditInvoice={(inv) => {
+                        setEditingInvoice(inv);
+                        setActivePage('builder');
+                        window.location.hash = '#builder';
+                      }}
+                    />
+                  )}
+                  {activePage === 'clients' && (
+                    <ClientsPage business={activeBusiness} states={states} currencies={currencies} />
+                  )}
+                  {activePage === 'catalog' && <CatalogPage business={activeBusiness} />}
+                  {activePage === 'recurring' && <RecurringPage business={activeBusiness} />}
+                </motion.div>
+              </AnimatePresence>
             ) : (
               <div className="p-10 text-center space-y-3">
-                <p className="text-slate-500 text-sm">Create your first business workspace to get started.</p>
+                <p className="text-slate-600 text-sm">Create your first business workspace to get started.</p>
                 <button
                   type="button"
                   onClick={() => setShowOnboarding(true)}
@@ -261,6 +274,14 @@ function AppShell() {
               setShowSettings(false);
               toast.success('Workspace settings saved.');
             }}
+            onDeleted={(deletedId) => {
+              const remaining = businesses.filter((b) => b.id !== deletedId);
+              setBusinesses(remaining);
+              handleSelectBusiness(remaining[0] || null);
+              setShowSettings(false);
+              toast.success('Workspace deleted permanently.');
+              if (remaining.length === 0) setShowOnboarding(true);
+            }}
           />
         </Suspense>
       )}
@@ -270,8 +291,10 @@ function AppShell() {
 
 export default function App() {
   return (
-    <ToastProvider>
-      <AppShell />
-    </ToastProvider>
+    <MotionConfig reducedMotion="user">
+      <ToastProvider>
+        <AppShell />
+      </ToastProvider>
+    </MotionConfig>
   );
 }

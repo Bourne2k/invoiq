@@ -139,6 +139,73 @@ def compute_growth_and_aspirations(
     quarter_start = date(today.year, q_month, 1)
     trailing_12m_start = today - timedelta(days=365)
 
+    # Empty workspace guard: never fabricate fake scores/grades on 0 invoices!
+    if inv_df.empty:
+        from ..models import CatalogItem
+        clients_count = int(len(clients_df))
+        catalog_count = int(db.query(CatalogItem).filter(CatalogItem.business_id == business_id).count())
+        goals = _get_or_default_goals(biz, 0.0)
+        milestones, next_milestone = _build_milestones(biz.currency, 0.0)
+        open_quotes = (
+            db.query(Invoice.grand_total, Invoice.exchange_rate)
+            .filter(Invoice.business_id == business_id, Invoice.doc_type.in_(["quote", "proforma"]))
+            .all()
+        )
+        next_month = (month_start + timedelta(days=32)).replace(day=1)
+        days_left = max(0, (next_month - month_start).days - ((today - month_start).days + 1))
+        return {
+            "currency": biz.currency,
+            "has_data": False,
+            "setup_status": {
+                "clients_count": clients_count,
+                "catalog_count": catalog_count,
+                "invoices_count": 0,
+            },
+            "health_scorecard": {
+                "total_score": None,
+                "grade": "Awaiting Data",
+                "pillars": [],
+            },
+            "goals": goals,
+            "attainment": {
+                "current_month_revenue": 0.0,
+                "monthly_pct": 0.0,
+                "days_left_in_month": days_left,
+                "required_daily_run_rate": round(goals["monthly_revenue_target"] / max(1, days_left), 2),
+                "current_quarter_revenue": 0.0,
+                "quarterly_pct": 0.0,
+                "trailing_12m_revenue": 0.0,
+                "annual_pct": 0.0,
+                "annualized_run_rate": 0.0,
+                "export_revenue": 0.0,
+                "export_share_pct": 0.0,
+            },
+            "milestones": milestones,
+            "next_milestone": next_milestone,
+            "top_levers": [],
+            "simulator_baseline": {
+                "annual_revenue": 0.0,
+                "gross_margin_pct": 0.0,
+                "aov": 0.0,
+                "active_clients": 0,
+                "avg_orders_per_client": 0.0,
+                "discount_erosion_pct": 0.0,
+            },
+            "quote_funnel": {
+                "open_quotes_count": len(open_quotes),
+                "open_pipeline_value": round(sum(float(gt) * float(fx or 1.0) for gt, fx in open_quotes), 2),
+                "converted_count": 0,
+                "win_rate_pct": 0.0,
+                "avg_days_to_close": None,
+            },
+            "forecast_confidence": {
+                "tier": "No Data",
+                "r2_score": 0.0,
+                "mape_pct": 0.0,
+                "note": "Create invoices across a few months to unlock holdout-validated revenue forecasting.",
+            },
+        }
+
     if not inv_df.empty:
         inv_df["ym"] = inv_df["issue_date"].dt.to_period("M")
         monthly = inv_df.groupby("ym")["grand_total"].sum().sort_index()
@@ -313,6 +380,7 @@ def compute_growth_and_aspirations(
 
     return {
         "currency": biz.currency,
+        "has_data": True,
         "health_scorecard": {
             "total_score": health_score,
             "grade": grade,

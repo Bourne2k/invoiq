@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { BarChart3, Layers, ShieldCheck, Sparkles } from 'lucide-react';
+import { motion } from 'framer-motion';
+import { BarChart3, Layers, Lock, ShieldCheck, Sparkles } from 'lucide-react';
 import { apiFetch, setToken } from '../api';
 import { User } from '../types';
 
@@ -46,38 +47,66 @@ export const LoginPage: React.FC<Props> = ({ onAuthenticated }) => {
     }
   };
 
+  const features = [
+    { icon: Layers, color: 'text-teal-300', text: '5 Config-Driven Business Archetypes' },
+    { icon: BarChart3, color: 'text-blue-300', text: '3-Month Revenue Forecast, RFM & Pareto Risk' },
+    { icon: ShieldCheck, color: 'text-emerald-300', text: 'Automatic CGST/SGST vs. IGST + Live UPI QR' },
+  ];
+
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 flex items-center justify-center p-6">
-      <div className="max-w-4xl w-full grid grid-cols-1 md:grid-cols-12 bg-white rounded-2xl shadow-2xl overflow-hidden">
-        <div className="md:col-span-6 bg-slate-900 text-white p-8 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center gap-3 mb-6">
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-500 to-teal-400 flex items-center justify-center font-bold text-lg">
+    <div className="min-h-screen iq-auth-bg flex items-center justify-center p-4 sm:p-6">
+      <motion.div
+        initial={{ opacity: 0, y: 16, scale: 0.985 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+        className="max-w-4xl w-full grid grid-cols-1 md:grid-cols-12 bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl shadow-black/40 border border-white/15 overflow-hidden"
+      >
+        <div className="md:col-span-6 bg-slate-950/95 text-white p-8 flex flex-col justify-between relative overflow-hidden">
+          <div className="absolute -top-24 -right-24 w-64 h-64 rounded-full bg-blue-600/20 blur-3xl pointer-events-none" />
+          <div className="absolute -bottom-24 -left-16 w-56 h-56 rounded-full bg-teal-500/15 blur-3xl pointer-events-none" />
+          <div className="relative z-10">
+            <div className="flex items-center gap-3 mb-7">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-500 to-teal-400 flex items-center justify-center font-bold text-lg shadow-lg shadow-blue-900/40">
                 IQ
               </div>
               <div>
-                <div className="text-xl font-bold">InvoIQ</div>
-                <div className="text-xs text-slate-400">Adaptive Invoicing & Sales Intelligence</div>
+                <div className="text-xl font-bold tracking-tight">InvoIQ</div>
+                <div className="text-xs text-slate-400">Adaptive Invoicing &amp; Sales Intelligence</div>
               </div>
             </div>
-            <h1 className="text-2xl font-bold leading-snug">
+            <h1 className="text-2xl font-bold leading-snug tracking-tight">
               Turn every invoice into predictive revenue intelligence.
             </h1>
             <p className="text-sm text-slate-300 mt-3 leading-relaxed">
-              Built for Retail, Freelancers, B2B Wholesale, Service Trades, and SaaS teams with automated GST splits, QR PDFs, and an ML-powered analytics engine.
+              Built for Retail, Freelancers, B2B Wholesale, Service Trades, and SaaS teams with automated GST splits, live ECB FX rates, scannable UPI QRs, and ML forecasting.
             </p>
-            <div className="mt-6 space-y-3 text-xs text-slate-300">
-              <div className="flex items-center gap-2.5"><Layers className="w-4 h-4 text-teal-400" /> 5 Config-Driven Business Archetypes</div>
-              <div className="flex items-center gap-2.5"><BarChart3 className="w-4 h-4 text-blue-400" /> 3-Month Revenue Forecast, RFM & Pareto Risk</div>
-              <div className="flex items-center gap-2.5"><ShieldCheck className="w-4 h-4 text-emerald-400" /> Automatic CGST/SGST vs. IGST + UPI QR PDFs</div>
+            <div className="mt-7 space-y-3 text-xs text-slate-100">
+              {features.map((f, idx) => {
+                const Icon = f.icon;
+                return (
+                  <motion.div
+                    key={f.text}
+                    initial={{ opacity: 0, x: -6 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    transition={{ delay: 0.05 + idx * 0.04, duration: 0.18 }}
+                    className="flex items-center gap-2.5 bg-white/10 border border-white/15 rounded-lg px-3 py-2"
+                  >
+                    <Icon className={`w-4 h-4 shrink-0 ${f.color}`} />
+                    <span>{f.text}</span>
+                  </motion.div>
+                );
+              })}
             </div>
           </div>
-          <div className="text-[11px] text-slate-500 pt-6 border-t border-slate-800">
-            LDRP Institute of Technology & Research, Gandhinagar &middot; B.E. Computer Engineering Capstone
+          <div className="relative z-10 text-[11px] text-slate-400 pt-6 mt-6 border-t border-slate-800/90 flex items-center justify-between gap-2">
+            <span>LDRP ITR Gandhinagar &middot; B.E. CE Capstone</span>
+            <span className="inline-flex items-center gap-1 text-slate-300">
+              <Lock className="w-3 h-3 text-emerald-400" /> bcrypt + JWT
+            </span>
           </div>
         </div>
 
-        <div className="md:col-span-6 p-8 flex flex-col justify-center">
+        <div className="md:col-span-6 p-8 flex flex-col justify-center bg-white">
           <h2 className="text-xl font-bold text-slate-900">
             {isRegister ? 'Create Account' : 'Sign in to InvoIQ'}
           </h2>
@@ -86,9 +115,10 @@ export const LoginPage: React.FC<Props> = ({ onAuthenticated }) => {
           </p>
 
           <button
+            type="button"
             onClick={handleDemoLogin}
             disabled={loading}
-            className="mt-5 w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-blue-600 to-teal-600 text-white font-semibold text-sm shadow hover:opacity-95 flex items-center justify-center gap-2"
+            className="mt-5 w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-blue-600 to-teal-600 text-white font-semibold text-sm shadow-md shadow-blue-900/15 hover:opacity-95 active:scale-[0.99] transition flex items-center justify-center gap-2 disabled:opacity-60"
           >
             <Sparkles className="w-4 h-4" />
             {loading ? 'Loading Demo...' : '1-Click Demo Login (3 Seeded Workspaces)'}
@@ -103,31 +133,69 @@ export const LoginPage: React.FC<Props> = ({ onAuthenticated }) => {
             {isRegister && (
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Full Name</label>
-                <input required value={name} onChange={(e) => setName(e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm" />
+                <input
+                  required
+                  minLength={2}
+                  autoComplete="name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500"
+                />
               </div>
             )}
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Email</label>
-              <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm" />
+              <input
+                type="email"
+                required
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500"
+              />
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Password</label>
-              <input type="password" required value={password} onChange={(e) => setPassword(e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm" />
+              <input
+                type="password"
+                required
+                minLength={isRegister ? 8 : undefined}
+                maxLength={128}
+                autoComplete={isRegister ? 'new-password' : 'current-password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500"
+              />
+              {isRegister && (
+                <p className="text-[11px] text-slate-500 mt-1">Minimum 8 characters (stored securely with bcrypt).</p>
+              )}
             </div>
-            {error && <div className="text-xs text-red-600 font-medium">{error}</div>}
-            <button type="submit" disabled={loading} className="w-full py-2.5 rounded-lg bg-slate-900 text-white font-semibold text-sm hover:bg-slate-800">
+            {error && (
+              <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2 font-medium">
+                {error}
+              </div>
+            )}
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full py-2.5 rounded-lg bg-slate-900 text-white font-semibold text-sm hover:bg-slate-800 active:scale-[0.99] transition disabled:opacity-60"
+            >
               {isRegister ? 'Register' : 'Sign In'}
             </button>
           </form>
 
           <button
-            onClick={() => setIsRegister(!isRegister)}
-            className="mt-4 text-xs text-blue-600 hover:underline text-center"
+            type="button"
+            onClick={() => {
+              setIsRegister(!isRegister);
+              setError('');
+            }}
+            className="mt-4 text-xs text-blue-600 hover:underline text-center font-medium"
           >
             {isRegister ? 'Already have an account? Sign in' : 'Need a new account? Register'}
           </button>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 };
