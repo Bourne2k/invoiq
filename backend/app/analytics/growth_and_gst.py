@@ -10,10 +10,11 @@ import numpy as np
 import pandas as pd
 from sqlalchemy.orm import Session
 
-from ..business_configs import INDIAN_STATES, sanitize_csv_cell
+from ..business_configs import INDIAN_STATES, format_money, sanitize_csv_cell
 from ..models import BusinessProfile, Client, Invoice, InvoiceItem
 from .engine import (
     Frames,
+    _is_current_partial_month,
     _load_business_frames,
     compute_cashflow_aging_and_reliability,
     compute_kpis,
@@ -41,11 +42,13 @@ def compute_gstin_check_digit(first14: str) -> str:
 
 
 def validate_gstin(gstin: str) -> bool:
-    """Validate 15-character GSTIN format AND official mod-36 check digit."""
+    """Validate 15-character GSTIN format, valid state code, AND official mod-36 check digit."""
     if not gstin or not gstin.strip():
         return False
     g = gstin.strip().upper()
     if not GSTIN_REGEX.match(g):
+        return False
+    if g[:2] not in INDIAN_STATES or g[:2] == "96":
         return False
     try:
         return compute_gstin_check_digit(g[:14]) == g[14]
@@ -148,7 +151,11 @@ def compute_growth_and_aspirations(
         milestones, next_milestone = _build_milestones(biz.currency, 0.0)
         open_quotes = (
             db.query(Invoice.grand_total, Invoice.exchange_rate)
-            .filter(Invoice.business_id == business_id, Invoice.doc_type.in_(["quote", "proforma"]))
+            .filter(
+                Invoice.business_id == business_id,
+                Invoice.doc_type.in_(["quote", "proforma"]),
+                Invoice.status != "cancelled",
+            )
             .all()
         )
         next_month = (month_start + timedelta(days=32)).replace(day=1)
@@ -208,17 +215,24 @@ def compute_growth_and_aspirations(
 
     if not inv_df.empty:
         inv_df["ym"] = inv_df["issue_date"].dt.to_period("M")
-        monthly = inv_df.groupby("ym")["grand_total"].sum().sort_index()
-        trailing_3m_avg = float(monthly.tail(3).mean()) if len(monthly) > 0 else 0.0
-        prior_3m_avg = float(monthly.iloc[-6:-3].mean()) if len(monthly) >= 6 else trailing_3m_avg
+        monthly = inv_df.groupby("ym")["net_grand_total"].sum().sort_index()
+        # Exclude incomplete current month from momentum & annualized run rate
+        completed = monthly[[not _is_current_partial_month(p, today) for p in monthly.index]]
+        m_basis = completed if len(completed) >= 3 else monthly
+        trailing_3m_avg = float(m_basis.tail(3).mean()) if len(m_basis) > 0 else 0.0
+        prior_3m_avg = float(m_basis.iloc[-6:-3].mean()) if len(m_basis) >= 6 else trailing_3m_avg
         momentum_pct = round(((trailing_3m_avg - prior_3m_avg) / prior_3m_avg * 100.0), 1) if prior_3m_avg > 0 else 0.0
 
-        cur_month_rev = float(inv_df[inv_df["issue_date"] >= pd.Timestamp(month_start)]["grand_total"].sum())
-        cur_quarter_rev = float(inv_df[inv_df["issue_date"] >= pd.Timestamp(quarter_start)]["grand_total"].sum())
-        trailing_12m_rev = float(inv_df[inv_df["issue_date"] >= pd.Timestamp(trailing_12m_start)]["grand_total"].sum())
+        cur_month_rev = float(inv_df[inv_df["issue_date"] >= pd.Timestamp(month_start)]["net_grand_total"].sum())
+        cur_quarter_rev = float(inv_df[inv_df["issue_date"] >= pd.Timestamp(quarter_start)]["net_grand_total"].sum())
+        trailing_12m_rev = float(inv_df[inv_df["issue_date"] >= pd.Timestamp(trailing_12m_start)]["net_grand_total"].sum())
+        trailing_12m_pretax = float(
+            (inv_df[inv_df["issue_date"] >= pd.Timestamp(trailing_12m_start)]["subtotal"]
+             - inv_df[inv_df["issue_date"] >= pd.Timestamp(trailing_12m_start)]["discount_total"]).sum()
+        )
 
-        export_rev = float(inv_df[inv_df["supply_type"].isin(["export_lut", "export_igst"])]["grand_total"].sum())
-        total_rev = float(inv_df["grand_total"].sum())
+        export_rev = float(inv_df[inv_df["supply_type"].isin(["export_lut", "export_igst"])]["net_grand_total"].sum())
+        total_rev = float(inv_df["net_grand_total"].sum())
         export_share_pct = round((export_rev / total_rev * 100.0), 1) if total_rev > 0 else 0.0
 
         active_clients_12m = int(inv_df[inv_df["issue_date"] >= pd.Timestamp(trailing_12m_start)]["client_id"].nunique())
@@ -230,6 +244,7 @@ def compute_growth_and_aspirations(
         cur_month_rev = 0.0
         cur_quarter_rev = 0.0
         trailing_12m_rev = 0.0
+        trailing_12m_pretax = 0.0
         export_rev = 0.0
         export_share_pct = 0.0
         active_clients_12m = 0
@@ -260,7 +275,8 @@ def compute_growth_and_aspirations(
     s_growth = min(20, max(4, int(round(12 + momentum_pct * 0.4))))
     gm = kpis["gross_margin_pct"]
     target_gm = goals["target_gross_margin_pct"]
-    s_profit = min(20, max(2, int(round((gm / max(1.0, target_gm)) * 16 - prof["discount_erosion_pct"] * 0.4))))
+    # Hitting 100% of target margin earns a full 20/20 (small discount erosion penalty capped gently)
+    s_profit = min(20, max(2, int(round((gm / max(1.0, target_gm)) * 20 - min(4.0, prof["discount_erosion_pct"] * 0.25)))))
     dso = kpis["dso_days"]
     target_dso = goals["target_dso_days"]
     s_cash = min(20, max(3, int(round(20 - max(0.0, dso - target_dso) * 0.45))))
@@ -299,47 +315,65 @@ def compute_growth_and_aspirations(
     ]
 
     levers = []
-    disc_gain = round((trailing_12m_rev * 0.02), 0)
-    if prof["discount_erosion_pct"] >= 3.0:
+    disc_gain = round(trailing_12m_pretax * 0.02, 0)
+    if prof["discount_erosion_pct"] >= 3.0 and disc_gain > 0:
         levers.append({
             "title": "Tighten Ad-Hoc Discounts by 2%",
             "impact_amount": disc_gain,
-            "impact_label": f"+{biz.currency} {disc_gain:,.0f}/yr direct profit",
-            "action": f"Current discount erosion is {prof['discount_erosion_pct']:.1f}%. Setting a 5% rep approval cap converts directly to bottom-line profit.",
+            "impact_label": f"+{format_money(disc_gain, biz.currency)}/yr profit",
+            "action": f"Discounts average {prof['discount_erosion_pct']:.1f}%. Adding an approval cap above 5% keeps more of every sale (estimated pre-tax).",
             "category": "margin",
+            "action_label": "Inspect Margins",
+            "action_page": "analytics",
+            "action_params": {"tab": "profitability"},
         })
-    if kpis["outstanding_receivables"] > 0:
+    today_ts = pd.Timestamp(today)
+    overdue_amt = float(inv_df[(inv_df["balance"] > 0.01) & (inv_df["due_date"] < today_ts)]["balance"].sum()) if not inv_df.empty else 0.0
+    if overdue_amt > 0:
         levers.append({
-            "title": "Unlock Overdue Receivables",
-            "impact_amount": round(kpis["outstanding_receivables"], 0),
-            "impact_label": f"{biz.currency} {kpis['outstanding_receivables']:,.0f} cash trapped",
-            "action": f"{kpis['overdue_count']} overdue invoice(s) are inflating DSO to {dso:.1f}d. Use 1-Click WhatsApp/Email Follow-Ups to collect faster.",
+            "title": "Collect Overdue Invoices",
+            "impact_amount": round(overdue_amt, 0),
+            "impact_label": f"{format_money(overdue_amt, biz.currency)} past due",
+            "action": f"{kpis['overdue_count']} overdue invoice(s) are waiting for payment. Send ready-made WhatsApp or email reminders.",
             "category": "cash",
+            "action_label": "Follow Up Now",
+            "action_page": "invoices",
+            "action_params": {"status": "overdue"},
         })
     at_risk = rfm.get("at_risk_high_value", [])
     if at_risk:
         risk_val = sum(c["monetary"] for c in at_risk)
         levers.append({
-            "title": f"Win Back {len(at_risk)} At-Risk High-Value Client(s)",
+            "title": f"Win Back {len(at_risk)} Quiet Top Client(s)",
             "impact_amount": round(risk_val, 0),
-            "impact_label": f"{biz.currency} {risk_val:,.0f} historical spend",
-            "action": f"Top slipping account: {at_risk[0]['company_name']}. Reach out with a tailored QBR or renewal offer before they churn.",
+            "impact_label": f"{format_money(risk_val, biz.currency)} past spend",
+            "action": f"Top slipping account: {at_risk[0]['company_name']}. Check in before they switch to another vendor.",
             "category": "retention",
+            "action_label": "Open At-Risk List",
+            "action_page": "analytics",
+            "action_params": {"tab": "rfm"},
         })
     if len(levers) < 3:
-        price_gain = round(trailing_12m_rev * 0.05, 0)
+        price_gain = round(trailing_12m_pretax * 0.05, 0)
         levers.append({
-            "title": "Test a 5% Pricing Tier Lift",
+            "title": "Test a 5% Price Increase",
             "impact_amount": price_gain,
-            "impact_label": f"+{biz.currency} {price_gain:,.0f}/yr revenue",
-            "action": "A modest 5% price adjustment on top-performing SKUs/services accelerates your next annual milestone with zero extra COGS.",
+            "impact_label": f"+{format_money(price_gain, biz.currency)}/yr est.",
+            "action": "A 5% rate adjustment on top-performing items boosts profit directly with zero extra cost.",
             "category": "growth",
+            "action_label": "Review Catalog",
+            "action_page": "catalog",
+            "action_params": {},
         })
 
-    # Quote-to-Cash Conversion Funnel (query only quotes + invoices metadata)
+    # Quote-to-Cash Conversion Funnel (exclude cancelled quotes/proformas!)
     open_quotes = (
         db.query(Invoice.grand_total, Invoice.exchange_rate)
-        .filter(Invoice.business_id == business_id, Invoice.doc_type.in_(["quote", "proforma"]))
+        .filter(
+            Invoice.business_id == business_id,
+            Invoice.doc_type.in_(["quote", "proforma"]),
+            Invoice.status != "cancelled",
+        )
         .all()
     )
     converted_count = 0
@@ -486,7 +520,7 @@ def compute_cashflow_deep(
         inv_df["gross_profit"] = inv_df["subtotal"] - inv_df["discount_total"] - inv_df["cogs"]
 
         m_inv = inv_df.groupby("ym").agg(
-            billed_revenue=("grand_total", "sum"),
+            billed_revenue=("net_grand_total", "sum"),
             gross_profit=("gross_profit", "sum"),
         )
 
@@ -525,6 +559,9 @@ def compute_cashflow_deep(
                         "category": "Dormant Client",
                         "title": f"{cname_map.get(cid, f'Client #{cid}')} is overdue for a reorder",
                         "detail": f"Usually orders every ~{avg_gap:.0f} days, but last invoice was {days_since} days ago.",
+                        "action_label": "New Invoice",
+                        "action_page": "builder",
+                        "action_params": {"clientId": int(cid)},
                     })
 
     if not items_df.empty:
@@ -534,12 +571,15 @@ def compute_cashflow_deep(
             if ns <= 0:
                 continue
             margin_pct = (ns - float(r["cogs"])) / ns * 100.0
-            if margin_pct < 12.0:
+            if margin_pct < 18.0:
                 operational_alerts.append({
-                    "severity": "critical" if margin_pct < 5.0 else "warning",
+                    "severity": "critical" if margin_pct < 8.0 else "warning",
                     "category": "Margin Leakage",
                     "title": f"Thin margin on {r['item_name']} ({margin_pct:.1f}%)",
-                    "detail": f"Net sales {biz.currency} {ns:,.0f} vs COGS {biz.currency} {float(r['cogs']):,.0f}. Review pricing or vendor cost.",
+                    "detail": f"Net sales {format_money(ns, biz.currency)} vs cost {format_money(float(r['cogs']), biz.currency)}. Review pricing or vendor cost.",
+                    "action_label": "Open Catalog",
+                    "action_page": "catalog",
+                    "action_params": {"q": str(r["item_name"])},
                 })
 
     if not inv_df.empty and not clients_df.empty:
@@ -552,8 +592,13 @@ def compute_cashflow_deep(
                     "severity": "critical",
                     "category": "Credit Exposure",
                     "title": f"{c['company_name']} exceeded credit limit",
-                    "detail": f"Outstanding {biz.currency} {ob:,.0f} exceeds limit of {biz.currency} {climit:,.0f}.",
+                    "detail": f"Outstanding {format_money(ob, biz.currency)} exceeds limit of {format_money(climit, biz.currency)}.",
+                    "action_label": "View Client",
+                    "action_page": "clients",
+                    "action_params": {"q": str(c["company_name"])},
                 })
+
+    operational_alerts.sort(key=lambda a: 0 if a["severity"] == "critical" else 1)
 
     return {
         "currency": biz.currency,
@@ -635,6 +680,7 @@ def compute_gstr1_pack(
             credit_note_rows.append({
                 "note_number": d.invoice_number,
                 "note_date": d.issue_date.isoformat(),
+                "note_type": "CDNR" if gstin else "CDNUR",
                 "original_invoice": inv_num_map.get(d.parent_invoice_id, "-"),
                 "client": (cl.company_name or cl.name) if cl else "-",
                 "gstin": gstin,
@@ -722,15 +768,30 @@ def compute_gstr1_pack(
         for g in b2c_groups.values()
     ]
 
+    # Allocate cart-level discounts proportionally per document so Table 12 HSN reconciles with Net Liability
+    doc_raw_net_sum: Dict[int, float] = {}
+    for it in items:
+        fx = doc_fx_map.get(it.invoice_id, 1.0)
+        net_i = float(it.quantity) * float(it.unit_price) * (1.0 - float(it.discount_pct or 0.0) / 100.0) * fx
+        doc_raw_net_sum[it.invoice_id] = doc_raw_net_sum.get(it.invoice_id, 0.0) + net_i
+    doc_target_net: Dict[int, float] = {
+        d.id: max(0.0, (float(d.subtotal) - float(d.discount_total)) * doc_fx_map.get(d.id, 1.0))
+        for d in docs
+    }
+
     hsn_agg: Dict[tuple, Dict[str, Any]] = {}
     for it in items:
         sign = doc_sign_map.get(it.invoice_id, 1.0)
         fx = doc_fx_map.get(it.invoice_id, 1.0)
         code = (it.hsn_sac_code or "UNSPECIFIED").strip() or "UNSPECIFIED"
+        uqc = (it.unit_label or "NOS").strip().upper() or "NOS"
         rate = round(float(it.tax_rate or 0.0), 2)
-        key = (code, rate)
+        key = (code, uqc, rate)
         gross = float(it.quantity) * float(it.unit_price) * fx
-        taxable = gross * (1.0 - float(it.discount_pct or 0.0) / 100.0) * sign
+        raw_net = gross * (1.0 - float(it.discount_pct or 0.0) / 100.0)
+        raw_sum = doc_raw_net_sum.get(it.invoice_id, raw_net)
+        cart_ratio = (doc_target_net.get(it.invoice_id, raw_sum) / raw_sum) if raw_sum > 0 else 1.0
+        taxable = raw_net * cart_ratio * sign
         tax_amt = taxable * (rate / 100.0)
         is_intra = doc_intra_map.get(it.invoice_id, True)
 
@@ -738,7 +799,7 @@ def compute_gstr1_pack(
             hsn_agg[key] = {
                 "hsn_sac": code,
                 "description": it.item_category or it.item_name[:35],
-                "uqc": it.unit_label or "NOS",
+                "uqc": uqc,
                 "tax_rate": rate,
                 "total_qty": 0.0,
                 "taxable_value": 0.0,
@@ -814,18 +875,23 @@ def export_gstr1_csv(
     buf = io.StringIO()
     w = csv.writer(buf)
 
+    curr = (pack.get("currency") or "INR").upper()
     if section == "b2b":
         w.writerow(["GSTIN", "GSTIN Valid", "Receiver Name", "Invoice No", "Invoice Date", "Place of Supply", "Taxable Value", "CGST", "SGST", "IGST", "Invoice Value"])
         for r in pack["b2b_register"]:
             w.writerow([sanitize_csv_cell(x) for x in [r["gstin"], r["gstin_valid"], r["receiver_name"], r["invoice_number"], r["invoice_date"], r["place_of_supply"], r["taxable_value"], r["cgst"], r["sgst"], r["igst"], r["invoice_value"]]])
+    elif section == "b2c":
+        w.writerow(["Place of Supply", "Supply Type", "Invoice Count", "Taxable Value", "CGST", "SGST", "IGST", "Total Value"])
+        for r in pack["b2c_summary"]:
+            w.writerow([sanitize_csv_cell(x) for x in [r["place_of_supply"], r["supply_type"], r["invoice_count"], r["taxable_value"], r["cgst"], r["sgst"], r["igst"], r["total_value"]]])
     elif section == "exports":
-        w.writerow(["Invoice No", "Date", "Client", "Country", "Export Type", "Currency", "Foreign Value", "FX Rate", "Taxable Value (INR)", "IGST (INR)"])
+        w.writerow(["Invoice No", "Date", "Client", "Country", "Export Type", "Currency", "Foreign Value", "FX Rate", f"Taxable Value ({curr})", f"IGST ({curr})"])
         for r in pack["exports_register"]:
             w.writerow([sanitize_csv_cell(x) for x in [r["invoice_number"], r["issue_date"], r["client"], r["country"], r["export_type"], r["currency"], r["foreign_value"], r["exchange_rate"], r["taxable_value_inr"], r["igst_inr"]]])
     elif section == "credit_notes":
-        w.writerow(["Credit Note No", "Date", "Original Invoice", "Client", "GSTIN", "Reason", "Taxable Value", "CGST", "SGST", "IGST", "Note Value"])
+        w.writerow(["Note Type", "Credit Note No", "Date", "Original Invoice", "Client", "GSTIN", "Reason", "Taxable Value", "CGST", "SGST", "IGST", "Note Value"])
         for r in pack["credit_notes_register"]:
-            w.writerow([sanitize_csv_cell(x) for x in [r["note_number"], r["note_date"], r["original_invoice"], r["client"], r["gstin"], r["reason"], r["taxable_value"], r["cgst"], r["sgst"], r["igst"], r["note_value"]]])
+            w.writerow([sanitize_csv_cell(x) for x in [r.get("note_type", "CDN"), r["note_number"], r["note_date"], r["original_invoice"], r["client"], r["gstin"], r["reason"], r["taxable_value"], r["cgst"], r["sgst"], r["igst"], r["note_value"]]])
     else:
         w.writerow(["HSN/SAC", "Description", "UQC", "Tax Rate %", "Total Qty", "Taxable Value", "CGST", "SGST", "IGST", "Total Value"])
         for r in pack["hsn_table_12"]:

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { apiFetch, formatINR } from '../api';
+import { todayISO } from '../utils/format';
 import { Modal } from './ui/Modal';
 import { useToast } from './ui/Toast';
 import { Invoice } from '../types';
@@ -18,7 +19,7 @@ export const PaymentModal: React.FC<Props> = ({ businessId, invoice, onClose, on
   const [amount, setAmount] = useState(String(balance));
   const [method, setMethod] = useState(invoice.currency && invoice.currency !== 'INR' ? 'SWIFT Wire' : 'UPI');
   const [refNo, setRefNo] = useState('');
-  const [payDate, setPayDate] = useState(new Date().toISOString().slice(0, 10));
+  const [payDate, setPayDate] = useState(todayISO());
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -58,8 +59,8 @@ export const PaymentModal: React.FC<Props> = ({ businessId, invoice, onClose, on
           <span className="font-bold text-slate-900">{formatINR(balance, invoice.currency)}</span>
         </div>
         <div>
-          <label className="block text-xs font-semibold text-slate-700 mb-1">Amount Received ({invoice.currency})</label>
-          <input type="number" step="0.01" min="0.01" required autoFocus value={amount} onChange={(e) => setAmount(e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm" />
+          <label htmlFor="pm-amt" className="block text-xs font-semibold text-slate-700 mb-1">Amount Received ({invoice.currency})</label>
+          <input id="pm-amt" type="number" step="0.01" min="0.01" max={balance} required autoFocus value={amount} onChange={(e) => setAmount(e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm tabular-nums" />
         </div>
         <div className="grid grid-cols-2 gap-3">
           <div>

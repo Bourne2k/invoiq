@@ -9,19 +9,21 @@ import calendar
 import csv
 import io
 from datetime import date, timedelta
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.stats import t as student_t
 from sklearn.linear_model import Ridge, RidgeCV
 from sklearn.preprocessing import StandardScaler
 from sqlalchemy.orm import Session
 
-from ..business_configs import sanitize_csv_cell
+from ..business_configs import format_money, sanitize_csv_cell
 from ..models import BusinessProfile, CatalogItem, Client, Invoice, InvoiceItem, Payment
 from .cache import DEFAULT_TTL_SECONDS, get_business_version, get_or_compute
 
-Frames = Tuple[BusinessProfile, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, float]
+Frames = Tuple[SimpleNamespace, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, float]
 
 
 def _load_business_frames(
@@ -35,7 +37,19 @@ def _load_business_frames(
     cache_key = ("frames", business_id, ver, str(start_date or ""), str(end_date or ""))
 
     def _query() -> Frames:
-        biz = db.query(BusinessProfile).filter(BusinessProfile.id == business_id).first()
+        biz_obj = db.query(BusinessProfile).filter(BusinessProfile.id == business_id).first()
+        # Store a plain immutable snapshot (never cache detached SQLAlchemy ORM instances across threads)
+        biz = SimpleNamespace(
+            id=biz_obj.id,
+            name=biz_obj.name,
+            business_type=biz_obj.business_type,
+            currency=biz_obj.currency or "INR",
+            state_code=biz_obj.state_code or "24",
+            gstin_or_tax_id=biz_obj.gstin_or_tax_id or "",
+            config_json=biz_obj.config_json or "{}",
+        ) if biz_obj else SimpleNamespace(
+            id=business_id, name="", business_type="retail_ecommerce", currency="INR", state_code="24", gstin_or_tax_id="", config_json="{}"
+        )
         inv_q = db.query(Invoice).filter(
             Invoice.business_id == business_id,
             Invoice.doc_type == "invoice",
@@ -104,8 +118,9 @@ def _load_business_frames(
                 "sgst_total": float(i.sgst_total) * fx_map[i.id],
                 "igst_total": float(i.igst_total) * fx_map[i.id],
                 "grand_total": float(i.grand_total) * fx_map[i.id],
-                "amount_paid": float(i.amount_paid) * fx_map[i.id],
                 "credited_amount": cn_by_parent.get(i.id, 0.0),
+                "net_grand_total": max(0.0, float(i.grand_total) * fx_map[i.id] - cn_by_parent.get(i.id, 0.0)),
+                "amount_paid": float(i.amount_paid) * fx_map[i.id],
                 "balance": max(0.0, (float(i.grand_total) - float(i.amount_paid)) * fx_map[i.id] - cn_by_parent.get(i.id, 0.0)),
                 "metadata_json": i.metadata_json or "{}",
             }
@@ -258,9 +273,9 @@ def compute_kpis(
     else:
         gross_margin_pct = 0.0
 
-    # MoM Growth comparing last two COMPLETED months (avoids fake mid-month drops)
+    # MoM Growth comparing last two COMPLETED months (net of credit notes, avoids fake mid-month drops)
     inv_df["ym"] = inv_df["issue_date"].dt.to_period("M")
-    monthly = inv_df.groupby("ym")["grand_total"].sum().sort_index()
+    monthly = inv_df.groupby("ym")["net_grand_total"].sum().sort_index()
     today = date.today()
     completed_months = [p for p in monthly.index if not _is_current_partial_month(p, today)]
     mom_basis = ""
@@ -305,18 +320,18 @@ def compute_kpis(
             {"key": "discount_erosion_pct", "label": "Discount Erosion", "value": round(disc_erosion, 2), "unit": "%", "status": "warning" if disc_erosion > 8 else "good"},
         ]
     elif btype == "freelancer_agency":
-        billable_realization = min(100.0, (net_collected / max(1.0, net_rev)) * 100.0)
+        collection_eff = min(100.0, (net_collected / max(1.0, net_rev)) * 100.0)
         repeat_clients = int((inv_df.groupby("client_id").size() >= 2).sum())
         total_active_clients = max(1, int(inv_df["client_id"].nunique()))
         retention_rate = repeat_clients / total_active_clients * 100.0
         industry_kpis = [
-            {"key": "billable_realization_pct", "label": "Billable Realization", "value": round(billable_realization, 1), "unit": "%", "status": "good" if billable_realization >= 85 else "warning"},
+            {"key": "billable_realization_pct", "label": "Collection Efficiency", "value": round(collection_eff, 1), "unit": "%", "status": "good" if collection_eff >= 85 else "warning"},
             {"key": "avg_project_value", "label": "Avg Project Invoice", "value": round(aov, 0), "unit": biz.currency, "status": "neutral"},
             {"key": "client_retention_rate", "label": "Repeat Client Rate", "value": round(retention_rate, 1), "unit": "%", "status": "good" if retention_rate >= 60 else "warning"},
         ]
     elif btype == "b2b_wholesale":
-        interstate_rev = float(inv_df[inv_df["igst_total"] > 0]["grand_total"].sum())
-        interstate_pct = (interstate_rev / max(1.0, total_rev)) * 100.0
+        interstate_rev = float(inv_df[inv_df["igst_total"] > 0]["net_grand_total"].sum())
+        interstate_pct = (interstate_rev / max(1.0, net_rev)) * 100.0
         total_credit_limit = float(clients_df["credit_limit"].sum()) if not clients_df.empty else 0.0
         credit_util = (outstanding / total_credit_limit * 100.0) if total_credit_limit > 0 else 0.0
         industry_kpis = [
@@ -329,15 +344,15 @@ def compute_kpis(
         labor_rev = float(items_df[items_df["item_category"].str.lower().str.contains("labor|service", na=False)]["net_sales"].sum()) if not items_df.empty else 0.0
         parts_share = (parts_rev / max(1.0, parts_rev + labor_rev)) * 100.0
         industry_kpis = [
-            {"key": "parts_vs_labor_ratio", "label": "Parts Share of Jobs", "value": round(parts_share, 1), "unit": "%", "status": "neutral"},
+            {"key": "parts_vs_labor_ratio", "label": "Parts Share (of Parts+Labor)", "value": round(parts_share, 1), "unit": "%", "status": "neutral"},
             {"key": "avg_job_ticket", "label": "Avg Job Ticket", "value": round(aov, 0), "unit": biz.currency, "status": "good"},
         ]
     else:  # saas_subscription
         last_complete = monthly.loc[completed_months[-1]] if completed_months else monthly.iloc[-1]
         last_month_rev = float(last_complete) if len(monthly) else 0.0
         industry_kpis = [
-            {"key": "mrr", "label": "Monthly Recurring Revenue (MRR)", "value": round(last_month_rev, 0), "unit": biz.currency, "status": "good"},
-            {"key": "arr", "label": "Annual Run Rate (ARR)", "value": round(last_month_rev * 12, 0), "unit": biz.currency, "status": "good"},
+            {"key": "mrr", "label": "Last Full Month Billed", "value": round(last_month_rev, 0), "unit": biz.currency, "status": "good"},
+            {"key": "arr", "label": "Annualized Run Rate", "value": round(last_month_rev * 12, 0), "unit": biz.currency, "status": "good"},
         ]
 
     return {
@@ -390,29 +405,33 @@ def compute_revenue_forecast(
             },
         }
 
+    months_ahead = max(1, min(24, int(months_ahead or 3)))
     inv_df["ym"] = inv_df["issue_date"].dt.to_period("M")
     monthly = inv_df.groupby("ym").agg(
-        revenue=("grand_total", "sum"),
+        revenue=("net_grand_total", "sum"),
         invoices=("id", "count"),
     ).sort_index()
 
-    full_idx = pd.period_range(monthly.index.min(), monthly.index.max(), freq="M")
-    monthly = monthly.reindex(full_idx, fill_value=0.0)
-
-    # Actual Cash Collected grouped by PAYMENT DATE (not invoice issue date!)
+    # Actual Cash Collected grouped by PAYMENT DATE (extend range if payments arrived after last invoice month)
     if not payments_df.empty:
         payments_df["ym"] = payments_df["payment_date"].dt.to_period("M")
         pay_by_month = payments_df.groupby("ym")["amount"].sum()
-        collected_vals = np.array([float(pay_by_month.get(p, 0.0)) for p in full_idx], dtype=float)
+        end_period = max(monthly.index.max(), pay_by_month.index.max())
+        start_period = monthly.index.min()
     else:
-        collected_vals = np.zeros(len(full_idx), dtype=float)
+        pay_by_month = pd.Series(dtype=float)
+        start_period, end_period = monthly.index.min(), monthly.index.max()
+
+    full_idx = pd.period_range(start_period, end_period, freq="M")
+    monthly = monthly.reindex(full_idx, fill_value=0.0)
+    collected_vals = np.array([float(pay_by_month.get(p, 0.0)) for p in full_idx], dtype=float)
 
     today = date.today()
     is_partial_flags = [_is_current_partial_month(p, today) for p in full_idx]
     partial_excluded = False
 
-    # Exclude an incomplete current month from model fitting when we have enough full months
-    if len(full_idx) >= 7 and is_partial_flags[-1]:
+    # Exclude an incomplete current month from model fitting whenever >= 4 full months remain
+    if len(full_idx) >= 5 and is_partial_flags[-1]:
         fit_mask = np.array([not f for f in is_partial_flags], dtype=bool)
         partial_excluded = True
     else:
@@ -467,12 +486,15 @@ def compute_revenue_forecast(
     def _calc_r2(actual: np.ndarray, pred: np.ndarray) -> float:
         ss_res = float(np.sum((actual - pred) ** 2))
         ss_tot = float(np.sum((actual - np.mean(actual)) ** 2))
-        return max(0.0, min(0.99, 1.0 - ss_res / ss_tot)) if ss_tot > 0 else 0.0
+        if ss_tot <= 1e-6:
+            return 1.0 if ss_res <= 1e-6 else 0.0
+        return max(0.0, min(0.9999, 1.0 - ss_res / ss_tot))
 
     # Tiered model selection using out-of-sample holdout MAE
     holdout_mape: Optional[float] = None
     trend_slope = 0.0
     model_name = "Rolling Average Baseline"
+    p_dim = 0
 
     if n_fit < 4:
         mean_val = float(np.mean(y_fit))
@@ -539,12 +561,14 @@ def compute_revenue_forecast(
     residuals = y_fit - y_hat_fit
     r2_in = _calc_r2(y_fit, y_hat_fit)
     mape_in = _calc_mape(y_fit, y_hat_fit)
-    dof = max(1, n_fit - (1 if n_fit < 4 else 2))
+    dof = max(1, n_fit - (p_dim + 1))
     std_err = float(np.sqrt(np.sum(residuals ** 2) / dof)) if n_fit > 2 else float(np.mean(y_fit) * 0.15)
+    t_crit = float(student_t.ppf(0.95, df=dof)) if dof >= 1 else 1.645
 
     # Honest confidence tier uses holdout MAPE when available
     eval_mape = holdout_mape if holdout_mape is not None else mape_in
-    if r2_in >= 0.65 and eval_mape <= 18.0:
+    is_flat_stable = float(np.mean(y_fit)) > 0 and eval_mape <= 5.0 and float(np.std(y_fit)) / max(1.0, float(np.mean(y_fit))) < 0.03
+    if is_flat_stable or (r2_in >= 0.65 and eval_mape <= 18.0):
         conf_tier = "High"
     elif r2_in >= 0.35 and eval_mape <= 28.0:
         conf_tier = "Moderate"
@@ -584,7 +608,7 @@ def compute_revenue_forecast(
     forecast_total = 0.0
     for step_idx, fut_period in enumerate(future_periods):
         pred = round(float(future_preds[step_idx]), 2)
-        half_band = 1.645 * std_err * float(future_lev[step_idx])
+        half_band = t_crit * std_err * float(future_lev[step_idx])
         low = round(max(0.0, pred - half_band), 2)
         high = round(pred + half_band, 2)
         forecast_total += pred
@@ -620,7 +644,7 @@ def compute_revenue_forecast(
             ft = np.array([n_fit - 1 + extra_step], dtype=float)
             fm = np.array([fut_period.month], dtype=float)
             pred = round(float(pred_fn(ft, fm)[0]), 2)
-            hb = 1.645 * std_err * float(leverage_fn(ft, fm)[0])
+            hb = t_crit * std_err * float(leverage_fn(ft, fm)[0])
             series.append({
                 "month": str(fut_period),
                 "actual": None,
@@ -690,7 +714,7 @@ def compute_rfm_segmentation(
         last_invoice=("issue_date", "max"),
         first_invoice=("issue_date", "min"),
         frequency=("id", "count"),
-        monetary=("grand_total", "sum"),
+        monetary=("net_grand_total", "sum"),
         outstanding=("balance", "sum"),
     ).reset_index()
     agg["recency_days"] = (ref_date - agg["last_invoice"]).dt.days.astype(int).clip(lower=0)
@@ -712,9 +736,7 @@ def compute_rfm_segmentation(
             return "Champions"
         if r >= 3 and f >= 3:
             return "Loyal"
-        if r >= 4 and f <= 2:
-            return "New" if freq <= 2 else "Potential Loyalist"
-        if r == 3 and f <= 2:
+        if r >= 3 and f <= 2:
             return "Potential Loyalist"
         if r <= 2 and (f >= 3 or m >= 4):
             return "At-Risk"
@@ -780,17 +802,17 @@ def compute_pareto_and_concentration(
             "concentration_risk": {"top1_share_pct": 0.0, "top3_share_pct": 0.0, "warning": False, "message": "No invoice data yet."},
         }
 
-    c_rev = inv_df.groupby("client_id")["grand_total"].sum().reset_index().sort_values("grand_total", ascending=False)
-    total_c = float(c_rev["grand_total"].sum()) or 1.0
+    c_rev = inv_df.groupby("client_id")["net_grand_total"].sum().reset_index().sort_values("net_grand_total", ascending=False)
+    total_c = float(c_rev["net_grand_total"].sum()) or 1.0
     c_rev = c_rev.merge(clients_df[["id", "name", "company_name"]], left_on="client_id", right_on="id", how="left")
-    c_rev["share_pct"] = c_rev["grand_total"] / total_c * 100.0
+    c_rev["share_pct"] = c_rev["net_grand_total"] / total_c * 100.0
     c_rev["cum_pct"] = c_rev["share_pct"].cumsum()
 
     clients_pareto = [
         {
             "client_id": int(r["client_id"]),
             "label": str(r["company_name"] or r["name"]),
-            "revenue": round(float(r["grand_total"]), 2),
+            "revenue": round(float(r["net_grand_total"]), 2),
             "share_pct": round(float(r["share_pct"]), 2),
             "cum_pct": round(float(r["cum_pct"]), 2),
         }
@@ -886,7 +908,8 @@ def compute_cashflow_aging_and_reliability(
     inv_pay = inv_df.merge(last_pay, left_on="id", right_on="invoice_id", how="left")
 
     def _days_late(row):
-        if pd.notnull(row["payment_date"]):
+        # Only treat an invoice as settled on payment_date when balance is actually cleared!
+        if row["balance"] <= 0.01 and pd.notnull(row["payment_date"]):
             return max(0, int((row["payment_date"] - row["due_date"]).days))
         if row["balance"] > 0.01 and today_ts > row["due_date"]:
             return int((today_ts - row["due_date"]).days)
@@ -1005,6 +1028,7 @@ def compute_profitability_and_discount_leakage(
         "by_item": by_item[:15],
         "discount_erosion_total": round(total_disc, 2),
         "discount_erosion_pct": round(erosion_pct, 2),
+        "low_margin_count": len(low_margin),
         "low_margin_items": low_margin[:8],
     }
 
@@ -1029,11 +1053,13 @@ def compute_anomalies_and_insights(
     inv_df = inv_df.copy()
     inv_df["ym"] = inv_df["issue_date"].dt.to_period("M")
     monthly = inv_df.groupby("ym").agg(
-        revenue=("grand_total", "sum"),
+        revenue=("net_grand_total", "sum"),
         discount=("discount_total", "sum"),
         subtotal=("subtotal", "sum"),
         count=("id", "count"),
     ).sort_index()
+    full_ym_idx = pd.period_range(monthly.index.min(), monthly.index.max(), freq="M")
+    monthly = monthly.reindex(full_ym_idx, fill_value=0.0)
     monthly["disc_rate"] = np.where(monthly["subtotal"] > 0, monthly["discount"] / monthly["subtotal"] * 100.0, 0.0)
 
     # Exclude incomplete current month so mid-month totals don't trigger false drop alerts
@@ -1048,31 +1074,35 @@ def compute_anomalies_and_insights(
         disc_med = float(m_done["disc_rate"].median())
         disc_mad = float(np.median(np.abs(m_done["disc_rate"] - disc_med)))
 
-        rev_scale = rev_mad if rev_mad > 0 else (float(m_done["revenue"].std(ddof=1)) * 0.6745 or 1.0)
-        disc_scale = disc_mad if disc_mad > 0 else (float(m_done["disc_rate"].std(ddof=1)) * 0.6745 or 1.0)
+        rev_floor = max(1000.0, rev_med * 0.08)
+        disc_floor = 2.0
+        rev_scale = rev_mad if rev_mad > 0 else (float(m_done["revenue"].std(ddof=1)) * 0.6745 or rev_floor)
+        disc_scale = disc_mad if disc_mad > 0 else (float(m_done["disc_rate"].std(ddof=1)) * 0.6745 or disc_floor)
 
         for ym, r in m_done.iterrows():
-            mz_rev = 0.6745 * (float(r["revenue"]) - rev_med) / rev_scale
-            if abs(mz_rev) >= 2.2:
+            rev_val = float(r["revenue"])
+            mz_rev = 0.6745 * (rev_val - rev_med) / rev_scale
+            if abs(mz_rev) >= 2.5 and abs(rev_val - rev_med) >= rev_floor:
                 anomalies.append({
                     "month": str(ym),
                     "metric": "Monthly Revenue",
-                    "value": round(float(r["revenue"]), 2),
+                    "value": round(rev_val, 2),
                     "z_score": round(mz_rev, 2),
                     "direction": "spike" if mz_rev > 0 else "drop",
-                    "severity": "high" if abs(mz_rev) >= 3.0 else "medium",
-                    "explanation": f"Revenue in {ym} deviated {abs(mz_rev):.1f} MAD-sigma {'above' if mz_rev > 0 else 'below'} the {n_m}-month median.",
+                    "severity": "high" if abs(mz_rev) >= 3.2 else "medium",
+                    "explanation": f"Revenue in {ym} ({format_money(rev_val, biz.currency)}) was {abs(mz_rev):.1f}× typical swing {'above' if mz_rev > 0 else 'below'} your {n_m}-month median ({format_money(rev_med, biz.currency)}).",
                 })
-            mz_disc = 0.6745 * (float(r["disc_rate"]) - disc_med) / disc_scale
-            if mz_disc >= 2.3:
+            disc_val = float(r["disc_rate"])
+            mz_disc = 0.6745 * (disc_val - disc_med) / disc_scale
+            if mz_disc >= 2.5 and (disc_val - disc_med) >= disc_floor:
                 anomalies.append({
                     "month": str(ym),
                     "metric": "Discount Rate",
-                    "value": round(float(r["disc_rate"]), 2),
+                    "value": round(disc_val, 2),
                     "z_score": round(mz_disc, 2),
                     "direction": "spike",
                     "severity": "medium",
-                    "explanation": f"Discount rate jumped to {r['disc_rate']:.1f}% in {ym} vs typical median {disc_med:.1f}%.",
+                    "explanation": f"Discount rate jumped to {disc_val:.1f}% in {ym} vs typical median {disc_med:.1f}%.",
                 })
 
     # Reuse preloaded frames & precomputed results — zero redundant SQL queries
@@ -1088,23 +1118,29 @@ def compute_anomalies_and_insights(
         slope = fm["trend_slope_monthly"]
         conf = fm.get("confidence_tier", "Moderate")
         sev = "warning" if conf == "Low (Volatile)" else ("positive" if slope >= 0 else "warning")
+        acc_pct = max(0, round(100 - float(fm["mape"])))
         insights.append({
             "type": "forecast",
             "severity": sev,
-            "title": f"3-Month Revenue Trajectory ({conf} Confidence)",
+            "title": f"Next 3 Months Outlook ({conf})",
             "body": (
-                f"Projected next 3 months: {biz.currency} {fm['predicted_next_3m_total']:,.0f} "
-                f"(R²={fm['r2']:.2f}, holdout/eval MAPE={fm['mape']:.1f}%). "
-                f"Trend slope is {'+' if slope >= 0 else ''}{biz.currency} {slope:,.0f}/month."
+                f"Projected revenue: {format_money(fm['predicted_next_3m_total'], biz.currency)} "
+                f"(~{acc_pct}% forecast accuracy). Monthly trend: {'+' if slope >= 0 else ''}{format_money(slope, biz.currency)}/mo."
             ),
+            "action_label": "Explore Growth Plan",
+            "action_page": "analytics",
+            "action_params": {"tab": "growth"},
         })
 
     if pareto["concentration_risk"]["warning"]:
         insights.append({
             "type": "concentration",
             "severity": "warning",
-            "title": "Client Concentration Risk Alert",
+            "title": "Client Concentration Risk",
             "body": pareto["concentration_risk"]["message"],
+            "action_label": "View Client Share",
+            "action_page": "analytics",
+            "action_params": {"tab": "rfm"},
         })
 
     if rfm["at_risk_high_value"]:
@@ -1112,11 +1148,14 @@ def compute_anomalies_and_insights(
         insights.append({
             "type": "churn",
             "severity": "warning",
-            "title": f"{len(rfm['at_risk_high_value'])} High-Value Client(s) At Risk of Churn",
+            "title": f"{len(rfm['at_risk_high_value'])} Top Client(s) Gone Quiet",
             "body": (
-                f"{top_risk['company_name']} ({biz.currency} {top_risk['monetary']:,.0f} lifetime value) "
-                f"has not placed an order in {top_risk['recency_days']} days. Schedule a retention follow-up."
+                f"{top_risk['company_name']} ({format_money(top_risk['monetary'], biz.currency)} total billed) "
+                f"hasn't ordered in {top_risk['recency_days']} days. Send a check-in or renewal offer."
             ),
+            "action_label": "See At-Risk Clients",
+            "action_page": "analytics",
+            "action_params": {"tab": "rfm"},
         })
 
     if prof["discount_erosion_pct"] > 5.0:
@@ -1125,20 +1164,26 @@ def compute_anomalies_and_insights(
             "severity": "info",
             "title": "Discount Leakage Opportunity",
             "body": (
-                f"Discounts eroded {biz.currency} {prof['discount_erosion_total']:,.0f} "
-                f"({prof['discount_erosion_pct']:.1f}% of gross sales). Tightening ad-hoc discounting by 2% lifts net profit directly."
+                f"Discounts reduced sales by {format_money(prof['discount_erosion_total'], biz.currency)} "
+                f"({prof['discount_erosion_pct']:.1f}% of gross). Trimming ad-hoc discounts directly boosts profit."
             ),
+            "action_label": "Review Margins",
+            "action_page": "analytics",
+            "action_params": {"tab": "profitability"},
         })
 
     if kpis["overdue_count"] > 0:
         insights.append({
             "type": "cashflow",
             "severity": "warning",
-            "title": f"{kpis['overdue_count']} Overdue Invoice(s) Impacting DSO",
+            "title": f"{kpis['overdue_count']} Overdue Invoice(s) Need Follow-Up",
             "body": (
-                f"Outstanding receivables stand at {biz.currency} {kpis['outstanding_receivables']:,.0f} "
-                f"(DSO {kpis['dso_days']:.1f} days). Follow-ups on 31+ day buckets accelerate collections."
+                f"Total unpaid balance: {format_money(kpis['outstanding_receivables'], biz.currency)} "
+                f"(avg. {kpis['dso_days']:.0f} days to get paid). Quick reminders speed up collections."
             ),
+            "action_label": "View Overdue",
+            "action_page": "invoices",
+            "action_params": {"status": "overdue"},
         })
 
     if anomalies:
@@ -1146,8 +1191,11 @@ def compute_anomalies_and_insights(
         insights.append({
             "type": "anomaly",
             "severity": "info" if latest_a["direction"] == "spike" and latest_a["metric"] == "Monthly Revenue" else "warning",
-            "title": f"Statistical Anomaly ({latest_a['month']})",
+            "title": f"Unusual Month ({latest_a['month']})",
             "body": latest_a["explanation"],
+            "action_label": "Check Cash Flow",
+            "action_page": "analytics",
+            "action_params": {"tab": "cashflow"},
         })
 
     return {"anomalies": anomalies, "insights": insights}
@@ -1186,19 +1234,55 @@ def compute_tax_summary(
     end_date: Optional[date] = None,
     frames: Optional[Frames] = None,
 ) -> Dict[str, Any]:
-    """GST / Tax Summary & Ledger Rows for Accounting Export."""
+    """GST / Tax Summary & Ledger Rows (including Credit Notes as negative entries to match GSTR-1)."""
     _, inv_df, _, clients_df, _, _, _ = (
         frames if frames is not None else _load_business_frames(db, business_id, start_date, end_date)
     )
-    if inv_df.empty:
+    cn_q = db.query(Invoice).filter(
+        Invoice.business_id == business_id,
+        Invoice.doc_type == "credit_note",
+        Invoice.status != "cancelled",
+    )
+    if start_date:
+        cn_q = cn_q.filter(Invoice.issue_date >= start_date)
+    if end_date:
+        cn_q = cn_q.filter(Invoice.issue_date <= end_date)
+    cn_docs = cn_q.all()
+
+    if inv_df.empty and not cn_docs:
         return {
             "totals": {"taxable_value": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total_tax": 0.0, "grand_total": 0.0},
             "monthly_breakdown": [],
             "ledger": [],
         }
 
-    inv_df["taxable_value"] = inv_df["subtotal"] - inv_df["discount_total"]
-    merged = inv_df.merge(clients_df[["id", "name", "company_name", "state_code"]], left_on="client_id", right_on="id", how="left")
+    parts = []
+    if not inv_df.empty:
+        df_pos = inv_df.copy()
+        df_pos["taxable_value"] = df_pos["subtotal"] - df_pos["discount_total"]
+        parts.append(df_pos[["id", "client_id", "invoice_number", "issue_date", "status", "taxable_value", "cgst_total", "sgst_total", "igst_total", "tax_total", "grand_total", "amount_paid"]])
+    if cn_docs:
+        cn_df = pd.DataFrame([
+            {
+                "id": c.id,
+                "client_id": c.client_id,
+                "invoice_number": c.invoice_number,
+                "issue_date": pd.Timestamp(c.issue_date),
+                "status": "credit_note",
+                "taxable_value": -((float(c.subtotal) - float(c.discount_total)) * float(c.exchange_rate or 1.0)),
+                "cgst_total": -(float(c.cgst_total) * float(c.exchange_rate or 1.0)),
+                "sgst_total": -(float(c.sgst_total) * float(c.exchange_rate or 1.0)),
+                "igst_total": -(float(c.igst_total) * float(c.exchange_rate or 1.0)),
+                "tax_total": -(float(c.tax_total) * float(c.exchange_rate or 1.0)),
+                "grand_total": -(float(c.grand_total) * float(c.exchange_rate or 1.0)),
+                "amount_paid": 0.0,
+            }
+            for c in cn_docs
+        ])
+        parts.append(cn_df)
+
+    combined = pd.concat(parts, ignore_index=True)
+    merged = combined.merge(clients_df[["id", "name", "company_name", "state_code"]], left_on="client_id", right_on="id", how="left")
     merged["ym"] = merged["issue_date"].dt.to_period("M").astype(str)
 
     m_grp = merged.groupby("ym").agg(

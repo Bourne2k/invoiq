@@ -125,6 +125,27 @@ def export_clients_csv(
     )
 
 
+_MAX_CSV_BYTES = 2 * 1024 * 1024
+
+
+def _clean_import_text(val: Optional[str]) -> str:
+    s = (val or "").strip()
+    if len(s) >= 2 and s[0] == "'" and s[1] in ("=", "+", "-", "@"):
+        return s[1:]
+    return s
+
+
+def _safe_float(val: Optional[str], default: float = 0.0) -> float:
+    if val is None or str(val).strip() == "":
+        return default
+    cleaned = str(val).replace(",", "").strip()
+    try:
+        num = float(cleaned)
+        return num if num >= 0 and num == num else default
+    except ValueError:
+        return default
+
+
 @router.post("/import-csv")
 async def import_clients_csv(
     business_id: int,
@@ -133,27 +154,39 @@ async def import_clients_csv(
     current_user: User = Depends(get_current_user),
 ):
     _verify_biz(db, business_id, current_user.id)
-    raw = (await file.read()).decode("utf-8", errors="ignore")
+    raw_bytes = await file.read(_MAX_CSV_BYTES + 1)
+    if len(raw_bytes) > _MAX_CSV_BYTES:
+        raise HTTPException(status_code=400, detail="CSV file exceeds 2 MB limit.")
+    raw = raw_bytes.decode("utf-8-sig", errors="ignore")
     reader = csv.DictReader(io.StringIO(raw))
     created = 0
+    skipped = 0
     for row in reader:
-        name = (row.get("name") or "").strip()
+        name = _clean_import_text(row.get("name"))
         if not name:
+            skipped += 1
             continue
         db.add(Client(
             business_id=business_id,
-            name=name,
-            company_name=(row.get("company_name") or "").strip(),
-            email=(row.get("email") or "").strip(),
-            phone=(row.get("phone") or "").strip(),
-            country=(row.get("country") or "India").strip(),
-            state_code=(row.get("state_code") or "24").strip(),
-            default_currency=(row.get("default_currency") or "").strip(),
-            tax_id=(row.get("tax_id") or "").strip(),
-            billing_address=(row.get("billing_address") or "").strip(),
-            credit_limit=float(row.get("credit_limit") or 0),
+            name=name[:140],
+            company_name=_clean_import_text(row.get("company_name"))[:180],
+            email=_clean_import_text(row.get("email"))[:180],
+            phone=_clean_import_text(row.get("phone"))[:40],
+            country=(_clean_import_text(row.get("country")) or "India")[:80],
+            state_code=(_clean_import_text(row.get("state_code")) or "24")[:10],
+            default_currency=_clean_import_text(row.get("default_currency")).upper()[:10],
+            tax_id=_clean_import_text(row.get("tax_id")).upper()[:60],
+            billing_address=_clean_import_text(row.get("billing_address")),
+            credit_limit=_safe_float(row.get("credit_limit"), 0.0),
         ))
         created += 1
+    db.add(AuditLog(
+        business_id=business_id,
+        user_id=current_user.id,
+        action="IMPORT_CLIENTS_CSV",
+        entity_type="client",
+        details_json=json.dumps({"imported": created, "skipped": skipped}),
+    ))
     db.commit()
     bump_business_cache(business_id)
-    return {"imported": created}
+    return {"imported": created, "skipped": skipped}

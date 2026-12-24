@@ -545,7 +545,7 @@ def test_workspace_delete_empty_growth_fx_qr_and_security_headers(client, auth_h
     cat = client.post(
         f"/api/businesses/{temp_bid}/catalog",
         headers=auth_headers,
-        json={"name": "QA Retainer", "hsn_sac_code": "998314", "unit_price": 1000.0, "unit_cost": 200.0, "tax_rate": 18.0},
+        json={"name": "QA Retainer", "hsn_sac_code": "998314", "unit_price": 1000.0, "unit_cost_cogs": 200.0, "default_tax_rate": 18.0},
     ).json()
     inv = client.post(
         f"/api/businesses/{temp_bid}/invoices",
@@ -588,5 +588,148 @@ def test_workspace_delete_empty_growth_fx_qr_and_security_headers(client, auth_h
     # Confirm deleted workspace is gone from list
     remaining_ids = [b["id"] for b in client.get("/api/businesses", headers=auth_headers).json()]
     assert temp_bid not in remaining_ids
+
+
+def test_security_idor_xml_pdf_integrity_and_reconciliation(client, auth_headers):
+    from datetime import date, timedelta
+
+    # 1. All Indian states/UTs populated
+    states = client.get("/api/businesses/configs").json()["states"]
+    assert len(states) >= 35
+    for code in ("03", "06", "23", "24", "27", "32", "37"):
+        assert code in states
+
+    bizs = client.get("/api/businesses", headers=auth_headers).json()
+    b1, b2 = bizs[0], bizs[1]
+    b1_cat = client.get(f"/api/businesses/{b1['id']}/catalog", headers=auth_headers).json()[0]
+    b2_cl = client.get(f"/api/businesses/{b2['id']}/clients", headers=auth_headers).json()[0]
+
+    # 2. Cross-tenant / cross-workspace CatalogItem IDOR rejected cleanly with HTTP 400
+    idor = client.post(
+        f"/api/businesses/{b2['id']}/invoices",
+        headers=auth_headers,
+        json={
+            "client_id": b2_cl["id"],
+            "doc_type": "invoice",
+            "status": "sent",
+            "items": [{
+                "catalog_item_id": b1_cat["id"],
+                "item_name": "Stolen Ref",
+                "quantity": 1,
+                "unit_price": 100.0,
+                "tax_rate": 18.0,
+            }],
+        },
+    )
+    assert idor.status_code == 400
+
+    # 3. Strict validation: block credit_note via POST /invoices, block status='paid' without payment, block discount>100
+    assert client.post(
+        f"/api/businesses/{b2['id']}/invoices",
+        headers=auth_headers,
+        json={"client_id": b2_cl["id"], "doc_type": "credit_note", "items": [{"item_name": "x", "quantity": 1, "unit_price": 10}]},
+    ).status_code == 422
+
+    assert client.post(
+        f"/api/businesses/{b2['id']}/invoices",
+        headers=auth_headers,
+        json={"client_id": b2_cl["id"], "doc_type": "invoice", "status": "paid", "items": [{"item_name": "x", "quantity": 1, "unit_price": 10}]},
+    ).status_code == 400
+
+    assert client.post(
+        f"/api/businesses/{b2['id']}/invoices",
+        headers=auth_headers,
+        json={"client_id": b2_cl["id"], "doc_type": "invoice", "status": "sent", "items": [{"item_name": "x", "quantity": 1, "unit_price": 10, "discount_pct": 150}]},
+    ).status_code == 422
+
+    # 4. XML special chars in client/item name render cleanly in PDF + cart_discount_pct persists across edits
+    temp_ws = client.post(
+        "/api/businesses",
+        headers=auth_headers,
+        json={"name": "AT&T <QA> & Co", "business_type": "freelancer_agency", "state_code": "24"},
+    ).json()
+    tid = temp_ws["id"]
+    try:
+        cl = client.post(
+            f"/api/businesses/{tid}/clients",
+            headers=auth_headers,
+            json={"name": "R&D <Dept>", "company_name": "AT&T & Sons", "state_code": "24"},
+        ).json()
+        inv = client.post(
+            f"/api/businesses/{tid}/invoices",
+            headers=auth_headers,
+            json={
+                "client_id": cl["id"],
+                "doc_type": "invoice",
+                "status": "sent",
+                "issue_date": (date.today() - timedelta(days=40)).isoformat(),
+                "due_date": (date.today() - timedelta(days=20)).isoformat(),
+                "cart_discount_pct": 10.0,
+                "metadata": {"tds_pct": 10},
+                "items": [{"item_name": "Pack <v2> & Pro", "hsn_sac_code": "998314", "quantity": 1, "unit_price": 1000.0, "tax_rate": 18.0}],
+            },
+        ).json()
+        assert inv["cart_discount_pct"] == 10.0
+        # 1000 - 10% = 900 taxable; + 18% GST = 162 -> 1062; - 10% TDS on 900 = 90 -> 972.00
+        assert inv["grand_total"] == 972.0
+
+        # PDF with XML chars & TDS renders without 500 across all 3 themes
+        for th in ("classic_corporate", "modern_minimal", "compact_pos"):
+            pdf_r = client.get(f"/api/businesses/{tid}/invoices/{inv['id']}/pdf?theme={th}", headers=auth_headers)
+            assert pdf_r.status_code == 200
+            assert pdf_r.content[:4] == b"%PDF"
+
+        # Editing items preserves cart_discount_pct=10 when omitted
+        edited = client.put(
+            f"/api/businesses/{tid}/invoices/{inv['id']}",
+            headers=auth_headers,
+            json={"items": [{"item_name": "Pack <v2> & Pro", "hsn_sac_code": "998314", "quantity": 2, "unit_price": 1000.0, "tax_rate": 18.0}]},
+        ).json()
+        assert edited["cart_discount_pct"] == 10.0
+        assert edited["grand_total"] == 1944.0
+
+        # Overpayment rejected cleanly
+        over_p = client.post(
+            f"/api/businesses/{tid}/invoices/{inv['id']}/payments",
+            headers=auth_headers,
+            json={"amount": 5000.0, "payment_method": "UPI"},
+        )
+        assert over_p.status_code == 400
+
+        # Small partial payment on overdue invoice MUST keep avg_days_late > 0 (regression for partial-pay bug!)
+        p = client.post(
+            f"/api/businesses/{tid}/invoices/{inv['id']}/payments",
+            headers=auth_headers,
+            json={"amount": 100.0, "payment_method": "UPI", "payment_date": (date.today() - timedelta(days=25)).isoformat()},
+        )
+        assert p.status_code == 200
+        cf = client.get(f"/api/analytics/{tid}/cashflow", headers=auth_headers).json()
+        assert cf["client_reliability"][0]["avg_days_late"] >= 18.0
+
+        # Void payment restores balance & status
+        vp = client.delete(f"/api/businesses/{tid}/invoices/{inv['id']}/payments/{p.json()['id']}", headers=auth_headers)
+        assert vp.status_code == 200
+        assert vp.json()["amount_paid"] == 0.0
+
+        # Workspace update preserves saved goals when switching business_type
+        client.put(f"/api/analytics/{tid}/goals", headers=auth_headers, json={"monthly_revenue_target": 777000})
+        client.put(f"/api/businesses/{tid}", headers=auth_headers, json={"business_type": "retail_ecommerce"})
+        gh = client.get(f"/api/analytics/{tid}/growth-hub", headers=auth_headers).json()
+        assert gh["goals"]["monthly_revenue_target"] == 777000.0
+
+        # Audit log timestamps serialized as UTC ISO ending in Z
+        logs = client.get(f"/api/businesses/{tid}/audit-logs?limit=5", headers=auth_headers).json()
+        assert len(logs) >= 1 and logs[0]["timestamp"].endswith("Z")
+
+        # GSTR-1 B2C CSV export works + Table 12 HSN reconciles cart discount with net_liability
+        g1 = client.get(f"/api/analytics/{tid}/gstr1", headers=auth_headers).json()
+        hsn_taxable = round(sum(r["taxable_value"] for r in g1["hsn_table_12"]), 2)
+        assert hsn_taxable == g1["net_liability"]["net_taxable"]
+        b2c_csv = client.get(f"/api/analytics/{tid}/gstr1-export.csv?section=b2c", headers=auth_headers)
+        assert b2c_csv.status_code == 200
+        assert "Place of Supply,Supply Type" in b2c_csv.text
+    finally:
+        client.delete(f"/api/businesses/{tid}", headers=auth_headers)
+
 
 

@@ -17,11 +17,13 @@ export function currencySymbol(currency: string = 'INR'): string {
 export function formatINR(amount: number, currency: string = 'INR'): string {
   const val = Number(amount || 0);
   const curr = (currency || 'INR').toUpperCase();
+  const hasCents = Math.abs(Math.round(val * 100) % 100) !== 0;
+  const digits = hasCents ? 2 : 0;
   if (curr === 'INR') {
-    return '₹' + val.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    return '₹' + val.toLocaleString('en-IN', { minimumFractionDigits: digits, maximumFractionDigits: digits });
   }
   const sym = currencySymbol(curr);
-  return `${sym}${val.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+  return `${sym}${val.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
 
 export function formatWholeCurrency(amount: number, currency: string = 'INR'): string {
@@ -74,4 +76,38 @@ export function formatMonthLabel(isoYm: string): string {
 export function formatShortLabel(text: string, maxLen: number = 14): string {
   if (!text) return '';
   return text.length > maxLen ? text.slice(0, maxLen - 1).trimEnd() + '…' : text;
+}
+
+/** Local calendar date YYYY-MM-DD (avoids IST/UTC off-by-1-day shifts from toISOString()). */
+export function toLocalISO(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function todayISO(): string {
+  return toLocalISO(new Date());
+}
+
+export function addDaysISO(isoDate: string, days: number): string {
+  const parts = (isoDate || '').split('-').map(Number);
+  const base = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date();
+  base.setDate(base.getDate() + days);
+  return toLocalISO(base);
+}
+
+/** Format ISO timestamps safely as local date/time (appends Z if naive UTC). */
+export function formatDateTimeLocal(ts: string): string {
+  if (!ts) return '';
+  const hasTz = /[zZ]|[+-]\d{2}:\d{2}$/.test(ts);
+  const d = new Date(hasTz ? ts : `${ts}Z`);
+  if (Number.isNaN(d.getTime())) return ts;
+  return d.toLocaleString(undefined, {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }

@@ -126,6 +126,31 @@ def export_catalog_csv(
     )
 
 
+_MAX_CSV_BYTES = 2 * 1024 * 1024
+
+
+def _clean_import_text(val: Optional[str]) -> str:
+    s = (val or "").strip()
+    if len(s) >= 2 and s[0] == "'" and s[1] in ("=", "+", "-", "@"):
+        return s[1:]
+    return s
+
+
+def _safe_float(val: Optional[str], default: float = 0.0, allow_neg: bool = False) -> float:
+    if val is None or str(val).strip() == "":
+        return default
+    cleaned = str(val).replace(",", "").strip()
+    try:
+        num = float(cleaned)
+        if num != num:
+            return default
+        if not allow_neg and num < 0:
+            return default
+        return num
+    except ValueError:
+        return default
+
+
 @router.post("/import-csv")
 async def import_catalog_csv(
     business_id: int,
@@ -134,28 +159,40 @@ async def import_catalog_csv(
     current_user: User = Depends(get_current_user),
 ):
     _verify_biz(db, business_id, current_user.id)
-    raw = (await file.read()).decode("utf-8", errors="ignore")
+    raw_bytes = await file.read(_MAX_CSV_BYTES + 1)
+    if len(raw_bytes) > _MAX_CSV_BYTES:
+        raise HTTPException(status_code=400, detail="CSV file exceeds 2 MB limit.")
+    raw = raw_bytes.decode("utf-8-sig", errors="ignore")
     reader = csv.DictReader(io.StringIO(raw))
     created = 0
+    skipped = 0
     for row in reader:
-        name = (row.get("name") or "").strip()
+        name = _clean_import_text(row.get("name"))
         if not name:
+            skipped += 1
             continue
         db.add(CatalogItem(
             business_id=business_id,
-            sku_or_code=(row.get("sku_or_code") or "").strip(),
-            hsn_sac_code=(row.get("hsn_sac_code") or "").strip(),
-            name=name,
-            description=(row.get("description") or "").strip(),
-            category=(row.get("category") or "General").strip(),
-            item_type=(row.get("item_type") or "product").strip(),
-            unit_price=float(row.get("unit_price") or 0),
-            unit_cost_cogs=float(row.get("unit_cost_cogs") or 0),
-            default_tax_rate=float(row.get("default_tax_rate") or 18),
-            stock_qty=float(row.get("stock_qty") or 0),
-            reorder_level=float(row.get("reorder_level") or 5),
+            sku_or_code=_clean_import_text(row.get("sku_or_code"))[:60],
+            hsn_sac_code=_clean_import_text(row.get("hsn_sac_code"))[:30],
+            name=name[:180],
+            description=_clean_import_text(row.get("description")),
+            category=(_clean_import_text(row.get("category")) or "General")[:100],
+            item_type=(_clean_import_text(row.get("item_type")) or "product")[:30],
+            unit_price=_safe_float(row.get("unit_price"), 0.0),
+            unit_cost_cogs=_safe_float(row.get("unit_cost_cogs"), 0.0),
+            default_tax_rate=min(100.0, _safe_float(row.get("default_tax_rate"), 18.0)),
+            stock_qty=_safe_float(row.get("stock_qty"), 0.0, allow_neg=True),
+            reorder_level=_safe_float(row.get("reorder_level"), 5.0),
         ))
         created += 1
+    db.add(AuditLog(
+        business_id=business_id,
+        user_id=current_user.id,
+        action="IMPORT_CATALOG_CSV",
+        entity_type="catalog_item",
+        details_json=json.dumps({"imported": created, "skipped": skipped}),
+    ))
     db.commit()
     bump_business_cache(business_id)
-    return {"imported": created}
+    return {"imported": created, "skipped": skipped}

@@ -1,3 +1,4 @@
+import os
 import re
 import threading
 import time
@@ -18,13 +19,33 @@ _RL_LOCK = threading.Lock()
 _RL_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
 _RL_WINDOW_SECONDS = 300.0
 _RL_MAX_ATTEMPTS = 25
+_RL_PRUNE_COUNTER = 0
+
+
+def _client_ip(request: Request) -> str:
+    # Only trust X-Forwarded-For when explicitly running behind a managed reverse proxy (e.g. Render)
+    if os.environ.get("RENDER", "").lower() == "true" or os.environ.get("INVOIQ_TRUST_PROXY") == "1":
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+    return request.client.host if request.client else "unknown"
 
 
 def _check_rate_limit(request: Request, action: str) -> None:
-    ip = (request.headers.get("x-forwarded-for", "").split(",")[0].strip()) or (request.client.host if request.client else "unknown")
-    key = f"{action}:{ip}"
+    global _RL_PRUNE_COUNTER
+    key = f"{action}:{_client_ip(request)}"
     now = time.monotonic()
     with _RL_LOCK:
+        _RL_PRUNE_COUNTER += 1
+        if _RL_PRUNE_COUNTER % 100 == 0:
+            stale_keys = [
+                k for k, dq in _RL_BUCKETS.items()
+                if not dq or (now - dq[-1]) > _RL_WINDOW_SECONDS
+            ]
+            for k in stale_keys:
+                del _RL_BUCKETS[k]
         dq = _RL_BUCKETS[key]
         while dq and (now - dq[0]) > _RL_WINDOW_SECONDS:
             dq.popleft()
@@ -78,7 +99,9 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
 
 @router.post("/demo-login", response_model=AuthResponse)
 def demo_login(request: Request, db: Session = Depends(get_db)):
-    """One-click Demo Login for effortless project demonstrations."""
+    """One-click Demo Login for project demonstrations (disable via INVOIQ_DISABLE_DEMO_LOGIN=1)."""
+    if os.environ.get("INVOIQ_DISABLE_DEMO_LOGIN") == "1":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Demo login is disabled in this environment.")
     _check_rate_limit(request, "demo")
     demo_email = "demo@invoiq.in"
     user = db.query(User).filter(User.email == demo_email).first()

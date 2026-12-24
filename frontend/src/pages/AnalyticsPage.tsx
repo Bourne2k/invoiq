@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertTriangle,
+  ArrowUpRight,
   CalendarClock,
+  CheckCircle2,
   FilePlus2,
   ShieldAlert,
   TrendingDown,
@@ -32,25 +34,28 @@ import {
   formatShortLabel,
   formatWholeCurrency,
 } from '../api';
+import { NavIntent } from '../components/CommandPalette';
 import { GrowthHubTab } from '../components/GrowthHubTab';
 import { Gstr1PackTab } from '../components/Gstr1PackTab';
+import { InfoTip } from '../components/ui/InfoTip';
 import { AnalyticsSkeleton } from '../components/ui/Skeleton';
 import { useToast } from '../components/ui/Toast';
 import { BusinessProfile } from '../types';
 
 interface Props {
   business: BusinessProfile;
-  onNavigate?: (page: string) => void;
+  initialTab?: string;
+  onNavigate?: (page: string, intent?: NavIntent) => void;
 }
 
 type TabId = 'growth' | 'cashflow' | 'rfm' | 'profitability' | 'gstr1';
 
 const TABS: Array<{ id: TabId; label: string }> = [
   { id: 'growth', label: 'Growth & Goals' },
-  { id: 'cashflow', label: 'Cash Flow & 13-Wk' },
-  { id: 'rfm', label: 'RFM & Pareto' },
+  { id: 'cashflow', label: 'Cash Flow' },
+  { id: 'rfm', label: 'Clients (RFM & 80/20)' },
   { id: 'profitability', label: 'Margins & Alerts' },
-  { id: 'gstr1', label: 'CA-Ready GSTR-1' },
+  { id: 'gstr1', label: 'GST Reports' },
 ];
 
 const SEG_COLORS: Record<string, string> = {
@@ -70,9 +75,18 @@ function readInitialTab(): TabId {
   return 'growth';
 }
 
-export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
+export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigate }) => {
   const toast = useToast();
-  const [tab, setTab] = useState<TabId>(readInitialTab);
+  const [tab, setTab] = useState<TabId>(() => {
+    if (initialTab && TABS.some((t) => t.id === initialTab)) return initialTab as TabId;
+    return readInitialTab();
+  });
+
+  useEffect(() => {
+    if (initialTab && TABS.some((t) => t.id === initialTab)) {
+      setTab(initialTab as TabId);
+    }
+  }, [initialTab]);
   const [paretoMode, setParetoMode] = useState<'clients' | 'products'>('clients');
   const [rfmFilter, setRfmFilter] = useState<'at_risk' | 'all'>('at_risk');
   const [gstrPeriod, setGstrPeriod] = useState<{ start?: string; end?: string }>({});
@@ -184,13 +198,7 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
   };
 
   const paretoData = pareto ? (paretoMode === 'clients' ? pareto.clients_pareto : pareto.products_pareto) : [];
-  const rfmRows = rfm
-    ? rfmFilter === 'all'
-      ? rfm.clients
-      : rfm.at_risk_high_value.length
-      ? rfm.at_risk_high_value
-      : rfm.clients.slice(0, 6)
-    : [];
+  const rfmRows = rfm ? (rfmFilter === 'all' ? rfm.clients : rfm.at_risk_high_value) : [];
 
   const renderEmptyState = (title: string, desc: string) => (
     <div className="card p-8 md:p-10 text-center space-y-4">
@@ -226,16 +234,24 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
     <div className="p-4 md:p-6 space-y-5 max-w-[1440px] mx-auto">
       <div className="flex flex-col gap-3">
         <div>
-          <h1 className="text-xl md:text-2xl font-bold text-slate-900">Deep Sales Intelligence &amp; Growth Engine</h1>
+          <h1 className="text-xl md:text-2xl font-bold text-slate-900">Insights &amp; GST Reports</h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Health scorecard, goals &amp; simulator, 13-week cash flow, RFM quintile scoring, Pareto 80/20, margins, and GSTR-1.
+            Track business health, upcoming cash flow, top &amp; slipping clients, item margins, and filing-ready GST tables.
           </p>
         </div>
 
-        {/* Single-row scrollable accessible tablist with animated underline indicator */}
+        {/* Single-row scrollable accessible tablist with animated underline indicator + arrow key support */}
         <div
           role="tablist"
-          aria-label="Analytics sections"
+          aria-label="Insights sections"
+          onKeyDown={(e) => {
+            if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+            e.preventDefault();
+            const cur = TABS.findIndex((t) => t.id === tab);
+            const next = e.key === 'ArrowRight' ? (cur + 1) % TABS.length : (cur - 1 + TABS.length) % TABS.length;
+            selectTab(TABS[next].id);
+            document.getElementById(`tab-${TABS[next].id}`)?.focus();
+          }}
           className="flex items-center gap-1 border-b border-slate-200/90 overflow-x-auto no-scrollbar"
         >
           {TABS.map((t) => {
@@ -245,7 +261,9 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
                 type="button"
                 role="tab"
                 id={`tab-${t.id}`}
+                aria-controls={`panel-${t.id}`}
                 aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
                 key={t.id}
                 onClick={() => selectTab(t.id)}
                 className={`iq-tab relative shrink-0 px-3.5 py-2.5 text-xs font-semibold transition-colors ${
@@ -267,7 +285,7 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
       </div>
 
       {/* Lazy-loaded Tab Panels */}
-      <div role="tabpanel" aria-labelledby={`tab-${tab}`} className="min-h-[300px]">
+      <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="min-h-[300px]">
         {loadingTab &&
           ((tab === 'growth' && !growthHub) ||
             (tab === 'cashflow' && (!cashflowDeep || !cashflow)) ||
@@ -305,38 +323,58 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
             )
           ) : (
           <div className="space-y-5">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {cashflowDeep.overdue_immediate_pool > 0 && (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <b>{formatWholeCurrency(cashflowDeep.overdue_immediate_pool, business.currency)}</b> is already past due and rolled into Week 1 of the Expected bar below.
+                </span>
+                {onNavigate && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('invoices', { status: 'overdue' })}
+                    className="font-bold text-amber-900 underline inline-flex items-center gap-0.5"
+                  >
+                    Chase overdue <ArrowUpRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
               <div className="card p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
-                    <CalendarClock className="w-4 h-4 text-blue-600" /> Rolling 13-Week Cash Inflow
+                    <CalendarClock className="w-4 h-4 text-blue-600" /> Next 13 Weeks Cash Inflow
+                    <InfoTip
+                      label="About reliability-adjusted inflows"
+                      text="Due Date shows when invoices are officially due. Expected shifts each invoice by how many days late that client usually pays."
+                    />
                   </h3>
                   <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full tabular-nums">
                     Expected: {formatWholeCurrency(cashflowDeep.total_13w_expected, business.currency)}
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mb-4">
-                  Contractual due dates vs. reliability-adjusted inflows (shifted by client payment delays)
+                  Official due dates vs. expected arrival based on client payment history
                 </p>
                 <div className="h-[260px]">
                   <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={cashflowDeep.rolling_13_weeks} margin={{ top: 6, right: 24, left: 4, bottom: 0 }}>
+                    <BarChart data={cashflowDeep.rolling_13_weeks} margin={{ top: 6, right: 20, left: 4, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                      <XAxis dataKey="week_label" tick={{ fontSize: 10, fill: '#64748B' }} interval={1} tickLine={false} padding={{ left: 4, right: 12 }} />
+                      <XAxis dataKey="week_label" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(s) => String(s).split(' ')[0]} interval={0} tickLine={false} padding={{ left: 4, right: 8 }} />
                       <YAxis tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={54} />
                       <Tooltip formatter={(v: any) => formatWholeCurrency(Number(v), business.currency)} />
                       <Legend wrapperStyle={{ fontSize: 11 }} />
-                      <Bar dataKey="contractual_inflow" name="Contractual Due" fill="#CBD5E1" radius={[3, 3, 0, 0]} />
-                      <Bar dataKey="reliability_adjusted_inflow" name="Reliability-Adjusted" fill="#2563EB" radius={[3, 3, 0, 0]} />
+                      <Bar dataKey="contractual_inflow" name="Official Due" fill="#CBD5E1" radius={[3, 3, 0, 0]} />
+                      <Bar dataKey="reliability_adjusted_inflow" name="Expected" fill="#2563EB" radius={[3, 3, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
               </div>
 
               <div className="card p-5">
-                <h3 className="font-bold text-sm text-slate-900 mb-1">Monthly Profit vs. Cash Collected</h3>
+                <h3 className="font-bold text-sm text-slate-900 mb-1">Monthly Profit vs. Cash Received</h3>
                 <p className="text-xs text-slate-500 mb-4">
-                  Flags &ldquo;profitable on paper, tight on cash&rdquo; months (payments grouped by payment date)
+                  Spotting months that looked profitable on paper but felt tight on cash
                 </p>
                 <div className="h-[260px]">
                   <ResponsiveContainer width="100%" height="100%">
@@ -358,10 +396,10 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
               <div className="card p-5">
                 <h3 className="font-bold text-sm text-slate-900 mb-1 flex items-center gap-2">
-                  <Wallet className="w-4 h-4 text-amber-600" /> Receivables Aging Buckets
+                  <Wallet className="w-4 h-4 text-amber-600" /> Unpaid Invoices by Age
                 </h3>
                 <p className="text-xs text-slate-500 mb-4">Unpaid balances (net of credit notes) grouped by days overdue</p>
                 <div className="h-[250px]">
@@ -481,17 +519,21 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
               <div className="card p-5">
                 <h3 className="font-bold text-sm text-slate-900 mb-1 flex items-center gap-2">
-                  <Users className="w-4 h-4 text-blue-600" /> RFM Quintile Segments by Revenue
+                  <Users className="w-4 h-4 text-blue-600" /> Client Segments by Revenue
+                  <InfoTip
+                    label="What is RFM scoring?"
+                    text="Scores every client 1–5 on Recency (how recently they bought), Frequency (how often), and Monetary value (how much they spent). Higher total = healthier relationship."
+                  />
                 </h3>
-                <p className="text-xs text-slate-500 mb-4">Deterministic Recency, Frequency &amp; Monetary 1–5 scoring</p>
+                <p className="text-xs text-slate-500 mb-4">Recency, order frequency &amp; total spend (net of credit notes)</p>
                 <div className="h-[280px]">
                   <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={rfm.segment_summary} margin={{ top: 6, right: 8, left: 4, bottom: 0 }}>
+                    <BarChart data={rfm.segment_summary} margin={{ top: 6, right: 8, left: 4, bottom: 8 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                      <XAxis dataKey="segment" tick={{ fontSize: 10, fill: '#64748B' }} tickLine={false} />
+                      <XAxis dataKey="segment" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(s) => formatShortLabel(String(s), 12)} interval={0} tickLine={false} />
                       <YAxis tick={{ fontSize: 11, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={54} />
                       <Tooltip
                         formatter={(v: any, _n: any, props: any) => [
@@ -511,7 +553,13 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
 
               <div className="card p-5">
                 <div className="flex items-center justify-between gap-2 mb-1">
-                  <h3 className="font-bold text-sm text-slate-900">Pareto (80/20) Revenue Distribution</h3>
+                  <h3 className="font-bold text-sm text-slate-900 flex items-center">
+                    Top Revenue Share (80/20)
+                    <InfoTip
+                      label="What is 80/20 Pareto?"
+                      text="Usually ~20% of clients or items generate ~80% of sales. The amber dashed line marks 80% cumulative revenue so you can spot over-reliance quickly."
+                    />
+                  </h3>
                   <div className="flex bg-slate-100 rounded-lg p-0.5 text-[11px] font-semibold">
                     <button
                       type="button"
@@ -532,16 +580,16 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
                 <p className="text-xs text-slate-500 mb-4">Revenue bars vs. cumulative % curve (dashed line marks 80%)</p>
                 <div className="h-[280px]">
                   <ResponsiveContainer width="100%" height="100%">
-                    <ComposedChart data={paretoData.slice(0, 8)} margin={{ top: 6, right: 8, left: 4, bottom: 16 }}>
+                    <ComposedChart data={paretoData.slice(0, 8)} margin={{ top: 6, right: 8, left: 4, bottom: 8 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
                       <XAxis
                         dataKey="label"
                         tick={{ fontSize: 10, fill: '#64748B' }}
-                        tickFormatter={(s) => formatShortLabel(String(s), 13)}
+                        tickFormatter={(s) => formatShortLabel(String(s), 11)}
                         interval={0}
                         angle={-18}
                         textAnchor="end"
-                        height={54}
+                        height={52}
                         tickLine={false}
                       />
                       <YAxis yAxisId="left" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={54} />
@@ -553,7 +601,7 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
                             : [formatWholeCurrency(Number(value), business.currency), name]
                         }
                       />
-                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      <Legend wrapperStyle={{ fontSize: 11, paddingTop: 10 }} />
                       <ReferenceLine yAxisId="right" y={80} stroke="#D97706" strokeDasharray="4 4" />
                       <Bar yAxisId="left" dataKey="revenue" name="Revenue" fill="#1E3A8A" radius={[4, 4, 0, 0]} />
                       <Line yAxisId="right" type="linear" dataKey="cum_pct" name="Cumulative %" stroke="#F59E0B" strokeWidth={2.5} dot={{ r: 3 }} />
@@ -585,17 +633,23 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
                   </button>
                 </div>
               </div>
-              <div className="overflow-x-auto">
+              {rfmFilter === 'at_risk' && rfmRows.length === 0 ? (
+                <div className="p-5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>No high-value clients are currently at risk of churning. Switch to <b>All Clients</b> to inspect every account.</span>
+                </div>
+              ) : (
+              <div className="iq-table-wrap">
                 <table className="w-full text-xs text-left">
                   <thead className="bg-slate-50 text-slate-500 uppercase text-[10px]">
                     <tr>
                       <th className="py-2.5 px-3">Client / Company</th>
                       <th className="py-2.5 px-3">Segment</th>
-                      <th className="py-2.5 px-3 text-right">Recency</th>
+                      <th className="py-2.5 px-3 text-right">Last Order</th>
                       <th className="py-2.5 px-3 text-right">Orders</th>
-                      <th className="py-2.5 px-3 text-right">Lifetime Spend</th>
+                      <th className="py-2.5 px-3 text-right">Net Spend</th>
                       <th className="py-2.5 px-3 text-center">R-F-M</th>
-                      <th className="py-2.5 px-3">Last Order</th>
+                      <th className="py-2.5 px-3 text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 tabular-nums">
@@ -606,22 +660,33 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
                         </td>
                         <td className="py-2.5 px-3">
                           <span
-                            className="px-2 py-0.5 rounded-full text-[10px] font-bold text-white"
+                            className="px-2 py-0.5 rounded-full text-[10px] font-bold text-white whitespace-nowrap"
                             style={{ backgroundColor: SEG_COLORS[c.segment] || '#64748B' }}
                           >
                             {c.segment}
                           </span>
                         </td>
-                        <td className="py-2.5 px-3 text-right font-medium text-amber-700">{c.recency_days}d</td>
+                        <td className="py-2.5 px-3 text-right font-medium text-amber-700 whitespace-nowrap">{c.recency_days}d ago</td>
                         <td className="py-2.5 px-3 text-right">{c.frequency}</td>
-                        <td className="py-2.5 px-3 text-right font-bold">{formatINR(c.monetary, business.currency)}</td>
+                        <td className="py-2.5 px-3 text-right font-bold whitespace-nowrap">{formatINR(c.monetary, business.currency)}</td>
                         <td className="py-2.5 px-3 text-center font-mono">{c.r_score}-{c.f_score}-{c.m_score}</td>
-                        <td className="py-2.5 px-3 text-slate-500">{c.last_invoice_date}</td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          {onNavigate && (
+                            <button
+                              type="button"
+                              onClick={() => onNavigate('builder', { clientId: c.client_id })}
+                              className="text-[11px] font-semibold text-blue-600 hover:underline"
+                            >
+                              New Invoice →
+                            </button>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
           </div>
           )
@@ -644,17 +709,17 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
               </div>
               <div className="card p-4">
                 <div className="text-[11px] text-slate-500 font-semibold uppercase">Low-Margin SKUs Flagged (&lt;18%)</div>
-                <div className="text-2xl font-bold text-amber-600 mt-1">{profitability.low_margin_items.length}</div>
-                <div className="text-xs text-slate-500 mt-0.5">Review unit pricing or COGS procurement</div>
+                <div className="text-2xl font-bold text-amber-600 mt-1">{profitability.low_margin_count ?? profitability.low_margin_items.length}</div>
+                <div className="text-xs text-slate-500 mt-0.5">Review unit pricing or item cost</div>
               </div>
               <div className="card p-4">
                 <div className="text-[11px] text-slate-500 font-semibold uppercase">Active Operational Alerts</div>
                 <div className="text-2xl font-bold text-blue-700 mt-1">{cashflowDeep.operational_alerts.length}</div>
-                <div className="text-xs text-slate-500 mt-0.5">Dormant repeat buyers, thin margins &amp; credit breaches</div>
+                <div className="text-xs text-slate-500 mt-0.5">Dormant buyers, thin margins &amp; credit breaches</div>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
               <div className="card p-5">
                 <h3 className="font-bold text-sm text-slate-900 mb-3">Revenue vs. COGS vs. Gross Profit by Category</h3>
                 <div className="h-[280px]">
@@ -698,6 +763,15 @@ export const AnalyticsPage: React.FC<Props> = ({ business, onNavigate }) => {
                             </span>
                           </div>
                           <div className="text-[11px] text-slate-600 mt-0.5">{a.detail}</div>
+                          {a.action_page && onNavigate && (
+                            <button
+                              type="button"
+                              onClick={() => onNavigate(a.action_page, a.action_params)}
+                              className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 hover:underline"
+                            >
+                              {a.action_label || 'Open'} <ArrowUpRight className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>

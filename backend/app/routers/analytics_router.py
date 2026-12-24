@@ -1,8 +1,8 @@
 from datetime import date
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Literal, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from ..analytics.cache import bump_business_cache
 from ..analytics.engine import (
@@ -32,12 +32,12 @@ router = APIRouter(prefix="/api/analytics/{business_id}", tags=["Deep Sales Anal
 
 
 class GoalsUpdateRequest(BaseModel):
-    monthly_revenue_target: Optional[float] = None
-    quarterly_revenue_target: Optional[float] = None
-    annual_revenue_target: Optional[float] = None
-    target_gross_margin_pct: Optional[float] = None
-    target_dso_days: Optional[float] = None
-    milestone_label: Optional[str] = None
+    monthly_revenue_target: Optional[float] = Field(default=None, gt=0, le=1e12, allow_inf_nan=False)
+    quarterly_revenue_target: Optional[float] = Field(default=None, gt=0, le=1e12, allow_inf_nan=False)
+    annual_revenue_target: Optional[float] = Field(default=None, gt=0, le=1e13, allow_inf_nan=False)
+    target_gross_margin_pct: Optional[float] = Field(default=None, gt=0, le=100, allow_inf_nan=False)
+    target_dso_days: Optional[float] = Field(default=None, ge=0, le=365, allow_inf_nan=False)
+    milestone_label: Optional[str] = Field(default=None, max_length=120)
 
 
 def _verify_biz(db: Session, business_id: int, user_id: int):
@@ -121,7 +121,7 @@ def analytics_gstr1(
 @router.get("/gstr1-export.csv")
 def analytics_gstr1_export_csv(
     business_id: int,
-    section: str = "hsn",
+    section: Literal["hsn", "b2b", "b2c", "exports", "credit_notes"] = "hsn",
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
     db: Session = Depends(get_db),
@@ -139,7 +139,7 @@ def analytics_gstr1_export_csv(
 @router.get("/forecast")
 def analytics_forecast(
     business_id: int,
-    months_ahead: int = 3,
+    months_ahead: int = Query(default=3, ge=1, le=24),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):

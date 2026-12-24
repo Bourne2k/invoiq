@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { AlertTriangle, Calendar, CheckCircle2, ChevronLeft, ChevronRight, Download, FileSpreadsheet, Globe } from 'lucide-react';
 import { downloadWithAuth, formatINR } from '../api';
+import { toLocalISO } from '../utils/format';
+import { InfoTip } from './ui/InfoTip';
 import { useToast } from './ui/Toast';
 import { BusinessProfile } from '../types';
 
@@ -20,6 +22,9 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
   const [b2bPage, setB2bPage] = useState(1);
   const [draftStart, setDraftStart] = useState(startDate);
   const [draftEnd, setDraftEnd] = useState(endDate);
+  const [activePreset, setActivePreset] = useState<'all' | 'this_month' | 'last_month' | 'this_quarter' | 'custom'>(
+    startDate || endDate ? 'custom' : 'all'
+  );
 
   const net = gstr1.net_liability;
 
@@ -42,16 +47,17 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
     let st = '';
     let en = '';
     if (preset === 'this_month') {
-      st = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
-      en = now.toISOString().slice(0, 10);
+      st = toLocalISO(new Date(now.getFullYear(), now.getMonth(), 1));
+      en = toLocalISO(now);
     } else if (preset === 'last_month') {
-      st = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString().slice(0, 10);
-      en = new Date(now.getFullYear(), now.getMonth(), 0).toISOString().slice(0, 10);
+      st = toLocalISO(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+      en = toLocalISO(new Date(now.getFullYear(), now.getMonth(), 0));
     } else if (preset === 'this_quarter') {
       const qStartM = Math.floor(now.getMonth() / 3) * 3;
-      st = new Date(now.getFullYear(), qStartM, 1).toISOString().slice(0, 10);
-      en = now.toISOString().slice(0, 10);
+      st = toLocalISO(new Date(now.getFullYear(), qStartM, 1));
+      en = toLocalISO(now);
     }
+    setActivePreset(preset);
     setDraftStart(st);
     setDraftEnd(en);
     setB2bPage(1);
@@ -82,7 +88,7 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
               onClick={() => exportCsv('hsn', `GSTR1_Table12_HSN_${business.id}.csv`)}
               className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
             >
-              <Download className="w-3.5 h-3.5" /> Table 12 HSN CSV
+              <Download className="w-3.5 h-3.5" /> HSN CSV
             </button>
             <button
               type="button"
@@ -90,6 +96,13 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
               className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               <Download className="w-3.5 h-3.5" /> B2B CSV
+            </button>
+            <button
+              type="button"
+              onClick={() => exportCsv('b2c', `GSTR1_B2C_${business.id}.csv`)}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="w-3.5 h-3.5" /> B2C CSV
             </button>
             <button
               type="button"
@@ -103,7 +116,7 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
               onClick={() => exportCsv('credit_notes', `GSTR1_CreditNotes_${business.id}.csv`)}
               className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
-              <Download className="w-3.5 h-3.5" /> Credit Notes CSV
+              <Download className="w-3.5 h-3.5" /> Credits CSV
             </button>
           </div>
         </div>
@@ -122,12 +135,16 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
               type="button"
               key={p.id}
               onClick={() => applyPreset(p.id)}
-              className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 font-medium text-slate-700"
+              className={`px-2.5 py-1 rounded-md border font-medium transition ${
+                activePreset === p.id
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'border-slate-200 bg-white hover:bg-slate-100 text-slate-700'
+              }`}
             >
               {p.label}
             </button>
           ))}
-          <div className="flex items-center gap-1.5 ml-auto flex-wrap">
+          <div className="flex items-center gap-1.5 sm:ml-auto flex-wrap">
             <input
               type="date"
               aria-label="Start date"
@@ -146,6 +163,7 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
             <button
               type="button"
               onClick={() => {
+                setActivePreset('custom');
                 setB2bPage(1);
                 onFilterPeriod(draftStart, draftEnd);
               }}
@@ -175,26 +193,37 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
           ))}
         </div>
 
-        {/* GSTIN Check-Digit Audit */}
+        {/* Own + Client GSTIN Check-Digit Audit */}
+        {!gstr1.business_gstin_valid && (
+          <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-950 flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">
+                {gstr1.business_gstin ? `Your business GSTIN (${gstr1.business_gstin}) failed validation` : 'No business GSTIN added yet'}
+              </div>
+              <div className="text-[11px] mt-0.5">Add or fix your 15-character GSTIN in Business Settings before filing GSTR-1.</div>
+            </div>
+          </div>
+        )}
         {gstr1.gstin_issues.length > 0 ? (
           <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <div className="font-bold">{gstr1.gstin_issues.length} Client GSTIN Validation Warning(s)</div>
+              <div className="font-bold">{gstr1.gstin_issues.length} Client GSTIN Warning(s)</div>
               <div className="text-[11px] mt-0.5">
-                {gstr1.gstin_issues.slice(0, 4).map((x: any) => `${x.client_name} (${x.gstin})`).join(', ')} — verify before GSTR-1 portal upload.
+                {gstr1.gstin_issues.slice(0, 4).map((x: any) => `${x.client_name} (${x.gstin})`).join(', ')} — verify before portal upload.
               </div>
             </div>
           </div>
-        ) : (
+        ) : gstr1.business_gstin_valid ? (
           <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>
-              All domestic B2B client GSTINs passed 15-character format &amp; official mod-36 check-digit verification.
-              {gstr1.lut_arn && <> &middot; <b>LUT ARN Active:</b> {gstr1.lut_arn}</>}
+              Your GSTIN &amp; all B2B client GSTINs passed format and check-digit verification.
+              {gstr1.lut_arn && <> &middot; <b>LUT ARN:</b> {gstr1.lut_arn}</>}
             </span>
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* Section Tabs */}
@@ -222,10 +251,18 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
 
         <div className="overflow-x-auto">
           {section === 'hsn' && (
+            gstr1.hsn_table_12.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                No HSN/SAC entries found in this filing period.
+              </div>
+            ) : (
             <table className="w-full text-xs text-left">
               <thead className="bg-slate-50 text-[10px] uppercase text-slate-500 border-b border-slate-200">
                 <tr>
-                  <th className="py-2.5 px-3">HSN / SAC</th>
+                  <th className="py-2.5 px-3">
+                    HSN / SAC
+                    <InfoTip label="About HSN/SAC" text="Standard tax classification codes required in GSTR-1 Table 12 (HSN for goods, SAC for services)." />
+                  </th>
                   <th className="py-2.5 px-3">Description</th>
                   <th className="py-2.5 px-3">UQC</th>
                   <th className="py-2.5 px-3 text-right">Rate%</th>
@@ -254,6 +291,7 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
                 ))}
               </tbody>
             </table>
+            )
           )}
 
           {section === 'b2b' && (
@@ -340,8 +378,8 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
                     <th className="py-2.5 px-3">Export Type</th>
                     <th className="py-2.5 px-3 text-right">Foreign Value</th>
                     <th className="py-2.5 px-3 text-right">FX Rate</th>
-                    <th className="py-2.5 px-3 text-right">Taxable (INR)</th>
-                    <th className="py-2.5 px-3 text-right">IGST (INR)</th>
+                    <th className="py-2.5 px-3 text-right">Taxable ({business.currency})</th>
+                    <th className="py-2.5 px-3 text-right">IGST ({business.currency})</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 tabular-nums">
@@ -359,9 +397,9 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
                         <span className="px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 font-semibold text-[10px]">{r.export_type}</span>
                       </td>
                       <td className="py-2.5 px-3 text-right font-semibold">{formatINR(r.foreign_value, r.currency)}</td>
-                      <td className="py-2.5 px-3 text-right">₹{r.exchange_rate}</td>
-                      <td className="py-2.5 px-3 text-right font-bold">{formatINR(r.taxable_value_inr, 'INR')}</td>
-                      <td className="py-2.5 px-3 text-right">{formatINR(r.igst_inr, 'INR')}</td>
+                      <td className="py-2.5 px-3 text-right">{formatINR(r.exchange_rate, business.currency)}</td>
+                      <td className="py-2.5 px-3 text-right font-bold">{formatINR(r.taxable_value_inr, business.currency)}</td>
+                      <td className="py-2.5 px-3 text-right">{formatINR(r.igst_inr, business.currency)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -387,8 +425,11 @@ export const Gstr1PackTab: React.FC<Props> = ({ business, gstr1, startDate, endD
                 </thead>
                 <tbody className="divide-y divide-slate-100 tabular-nums">
                   {gstr1.credit_notes_register.map((r: any) => (
-                    <tr key={r.note_number} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-3 font-mono font-bold text-rose-700">{r.note_number}</td>
+                  <tr key={r.note_number} className="hover:bg-slate-50">
+                    <td className="py-2.5 px-3">
+                      <div className="font-mono font-bold text-rose-700">{r.note_number}</div>
+                      {r.note_type && <span className="text-[10px] font-bold text-slate-500">{r.note_type}</span>}
+                    </td>
                       <td className="py-2.5 px-3">{r.note_date}</td>
                       <td className="py-2.5 px-3 font-mono">{r.original_invoice}</td>
                       <td className="py-2.5 px-3 font-medium">{r.client}</td>

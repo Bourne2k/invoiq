@@ -13,7 +13,10 @@ from .models import User
 logger = logging.getLogger("invoiq.auth")
 
 _ENV_SECRET = os.environ.get("INVOIQ_JWT_SECRET") or os.environ.get("INVOIQ_SECRET_KEY")
+_IS_PROD = os.environ.get("INVOIQ_ENV", "").lower() == "production" or os.environ.get("RENDER", "").lower() == "true"
 if not _ENV_SECRET:
+    if os.environ.get("INVOIQ_ENV", "").lower() == "production":
+        raise RuntimeError("INVOIQ_JWT_SECRET must be set when INVOIQ_ENV=production.")
     logger.warning(
         "INVOIQ_JWT_SECRET is not set; using development fallback key. Set INVOIQ_JWT_SECRET in production."
     )

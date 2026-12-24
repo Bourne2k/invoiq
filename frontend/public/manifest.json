@@ -1,10 +1,13 @@
 {
-  "name": "InvoIQ — Adaptive Multi-Business Invoicing & Deep Sales Intelligence",
+  "id": "/",
+  "name": "InvoIQ — Smart Invoicing & Sales Intelligence",
   "short_name": "InvoIQ",
-  "description": "Config-driven multi-business GST/Export invoicing, Credit Notes, 1-Click Follow-Ups, Entrepreneur Growth Hub, and CA-Ready GSTR-1 Intelligence.",
+  "description": "Fast multi-business GST/Export invoicing, payment reminders, cash-flow forecasting, and GST reports.",
+  "lang": "en",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
   "orientation": "any",
   "background_color": "#0F172A",
   "theme_color": "#1E3A8A",
@@ -14,13 +17,45 @@
       "src": "/icons/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     },
     {
       "src": "/icons/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-192-maskable.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "New Invoice",
+      "short_name": "New Invoice",
+      "url": "/#builder",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Invoices",
+      "short_name": "Invoices",
+      "url": "/#invoices",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Overview",
+      "short_name": "Overview",
+      "url": "/#dashboard",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     }
   ]
 }

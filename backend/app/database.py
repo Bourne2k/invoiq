@@ -24,15 +24,14 @@ Base = declarative_base()
 
 
 def ensure_schema_upgrades():
-    """Safely add Phase A/B columns to existing SQLite databases without losing user data."""
-    if not DATABASE_URL.startswith("sqlite"):
-        return
+    """Safely add new columns to existing SQLite or PostgreSQL databases without losing user data."""
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())
+    is_sqlite = DATABASE_URL.startswith("sqlite")
     upgrades = {
         "business_profiles": [
             ("upi_id", "VARCHAR(120) DEFAULT ''"),
-            ("upi_qr_lock_amount", "BOOLEAN DEFAULT 1 NOT NULL"),
+            ("upi_qr_lock_amount", "BOOLEAN DEFAULT 1 NOT NULL" if is_sqlite else "BOOLEAN DEFAULT TRUE NOT NULL"),
             ("lut_arn", "VARCHAR(80) DEFAULT ''"),
             ("bank_details", "TEXT DEFAULT ''"),
         ],
@@ -45,6 +44,7 @@ def ensure_schema_upgrades():
             ("exchange_rate", "FLOAT DEFAULT 1.0 NOT NULL"),
             ("parent_invoice_id", "INTEGER"),
             ("credit_reason", "VARCHAR(200) DEFAULT ''"),
+            ("cart_discount_pct", "FLOAT DEFAULT 0.0 NOT NULL"),
         ],
     }
     with engine.begin() as conn:
@@ -54,7 +54,10 @@ def ensure_schema_upgrades():
             existing = {c["name"] for c in inspector.get_columns(table)}
             for col_name, col_def in cols:
                 if col_name not in existing:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}"))
+                    if is_sqlite:
+                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}"))
+                    else:
+                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
 
 
 def get_db():

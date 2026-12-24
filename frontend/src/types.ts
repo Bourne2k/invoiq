@@ -103,6 +103,7 @@ export interface Invoice {
   due_date: string;
   subtotal: number;
   discount_total: number;
+  cart_discount_pct?: number;
   tax_total: number;
   cgst_total: number;
   sgst_total: number;

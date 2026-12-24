@@ -1,6 +1,20 @@
-from datetime import date, datetime
-from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from datetime import date, datetime, timezone
+from typing import Any, Dict, List, Literal, Optional
+from pydantic import BaseModel, Field, field_serializer
+
+
+def _iso_utc(dt: datetime) -> str:
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+DocTypeCreate = Literal["invoice", "quote", "proforma"]
+DocStatusInput = Literal["draft", "sent", "partial", "paid", "overdue", "cancelled"]
+SupplyTypeInput = Literal["domestic", "export_lut", "export_igst", "exempt"]
+FrequencyInput = Literal["weekly", "monthly", "quarterly", "yearly"]
 
 
 class RegisterRequest(BaseModel):
@@ -21,6 +35,10 @@ class UserOut(BaseModel):
     role: str
     created_at: datetime
 
+    @field_serializer("created_at")
+    def _ser_created(self, v: datetime) -> str:
+        return _iso_utc(v)
+
     model_config = {"from_attributes": True}
 
 
@@ -31,7 +49,7 @@ class AuthResponse(BaseModel):
 
 
 class BusinessProfileCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=180)
     business_type: str = "retail_ecommerce"
     currency: str = "INR"
     tax_regime: str = "GST"
@@ -40,7 +58,7 @@ class BusinessProfileCreate(BaseModel):
     address: str = ""
     logo_url: str = ""
     theme_color: str = "#1E3A8A"
-    default_payment_terms: int = 15
+    default_payment_terms: int = Field(default=15, ge=0, le=365)
     upi_id: str = ""
     upi_qr_lock_amount: bool = True
     lut_arn: str = ""
@@ -49,7 +67,7 @@ class BusinessProfileCreate(BaseModel):
 
 
 class BusinessProfileUpdate(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=180)
     business_type: Optional[str] = None
     currency: Optional[str] = None
     tax_regime: Optional[str] = None
@@ -58,7 +76,7 @@ class BusinessProfileUpdate(BaseModel):
     address: Optional[str] = None
     logo_url: Optional[str] = None
     theme_color: Optional[str] = None
-    default_payment_terms: Optional[int] = None
+    default_payment_terms: Optional[int] = Field(default=None, ge=0, le=365)
     upi_id: Optional[str] = None
     upi_qr_lock_amount: Optional[bool] = None
     lut_arn: Optional[str] = None
@@ -86,11 +104,15 @@ class BusinessProfileOut(BaseModel):
     config_json: str
     created_at: datetime
 
+    @field_serializer("created_at")
+    def _ser_created(self, v: datetime) -> str:
+        return _iso_utc(v)
+
     model_config = {"from_attributes": True}
 
 
 class ClientCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=140)
     company_name: str = ""
     email: str = ""
     phone: str = ""
@@ -99,11 +121,11 @@ class ClientCreate(BaseModel):
     default_currency: str = ""
     tax_id: str = ""
     billing_address: str = ""
-    credit_limit: float = 0.0
+    credit_limit: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
 
 
 class ClientUpdate(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=140)
     company_name: Optional[str] = None
     email: Optional[str] = None
     phone: Optional[str] = None
@@ -112,7 +134,7 @@ class ClientUpdate(BaseModel):
     default_currency: Optional[str] = None
     tax_id: Optional[str] = None
     billing_address: Optional[str] = None
-    credit_limit: Optional[float] = None
+    credit_limit: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
 
 
 class ClientOut(BaseModel):
@@ -130,36 +152,40 @@ class ClientOut(BaseModel):
     credit_limit: float
     created_at: datetime
 
+    @field_serializer("created_at")
+    def _ser_created(self, v: datetime) -> str:
+        return _iso_utc(v)
+
     model_config = {"from_attributes": True}
 
 
 class CatalogItemCreate(BaseModel):
     sku_or_code: str = ""
     hsn_sac_code: str = ""
-    name: str
+    name: str = Field(min_length=1, max_length=180)
     description: str = ""
     category: str = "General"
     item_type: str = "product"
-    unit_price: float = 0.0
-    unit_cost_cogs: float = 0.0
-    default_tax_rate: float = 18.0
-    stock_qty: float = 0.0
-    reorder_level: float = 5.0
+    unit_price: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    unit_cost_cogs: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    default_tax_rate: float = Field(default=18.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    stock_qty: float = Field(default=0.0, allow_inf_nan=False)
+    reorder_level: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)
     is_active: bool = True
 
 
 class CatalogItemUpdate(BaseModel):
     sku_or_code: Optional[str] = None
     hsn_sac_code: Optional[str] = None
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=180)
     description: Optional[str] = None
     category: Optional[str] = None
     item_type: Optional[str] = None
-    unit_price: Optional[float] = None
-    unit_cost_cogs: Optional[float] = None
-    default_tax_rate: Optional[float] = None
-    stock_qty: Optional[float] = None
-    reorder_level: Optional[float] = None
+    unit_price: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
+    unit_cost_cogs: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
+    default_tax_rate: Optional[float] = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
+    stock_qty: Optional[float] = Field(default=None, allow_inf_nan=False)
+    reorder_level: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
     is_active: Optional[bool] = None
 
 
@@ -184,16 +210,16 @@ class CatalogItemOut(BaseModel):
 
 class InvoiceItemIn(BaseModel):
     catalog_item_id: Optional[int] = None
-    item_name: str
+    item_name: str = Field(min_length=1, max_length=200)
     description: str = ""
     hsn_sac_code: str = ""
     item_category: str = "General"
-    quantity: float = 1.0
+    quantity: float = Field(default=1.0, gt=0.0, le=1_000_000.0, allow_inf_nan=False)
     unit_label: str = "pcs"
-    unit_price: float = 0.0
-    unit_cost_snapshot: Optional[float] = None
-    discount_pct: float = 0.0
-    tax_rate: float = 18.0
+    unit_price: float = Field(default=0.0, ge=0.0, le=1_000_000_000.0, allow_inf_nan=False)
+    unit_cost_snapshot: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
+    discount_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    tax_rate: float = Field(default=18.0, ge=0.0, le=100.0, allow_inf_nan=False)
     custom_fields_json: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -219,37 +245,37 @@ class InvoiceItemOut(BaseModel):
 
 class InvoiceCreate(BaseModel):
     client_id: int
-    invoice_number: Optional[str] = None
-    doc_type: str = "invoice"
-    status: str = "sent"
-    supply_type: str = "domestic"
+    invoice_number: Optional[str] = Field(default=None, max_length=60)
+    doc_type: DocTypeCreate = "invoice"
+    status: DocStatusInput = "sent"
+    supply_type: SupplyTypeInput = "domestic"
     currency: Optional[str] = None
-    exchange_rate: float = 1.0
+    exchange_rate: float = Field(default=1.0, gt=0.0, le=100_000.0, allow_inf_nan=False)
     issue_date: date = Field(default_factory=date.today)
     due_date: Optional[date] = None
-    cart_discount_pct: float = 0.0
+    cart_discount_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
     extra_charges: Dict[str, float] = Field(default_factory=dict)
     notes: str = ""
     terms: str = ""
     metadata: Dict[str, Any] = Field(default_factory=dict)
-    items: List[InvoiceItemIn]
+    items: List[InvoiceItemIn] = Field(min_length=1)
 
 
 class InvoiceUpdate(BaseModel):
     client_id: Optional[int] = None
-    doc_type: Optional[str] = None
-    status: Optional[str] = None
-    supply_type: Optional[str] = None
+    doc_type: Optional[DocTypeCreate] = None
+    status: Optional[DocStatusInput] = None
+    supply_type: Optional[SupplyTypeInput] = None
     currency: Optional[str] = None
-    exchange_rate: Optional[float] = None
+    exchange_rate: Optional[float] = Field(default=None, gt=0.0, le=100_000.0, allow_inf_nan=False)
     issue_date: Optional[date] = None
     due_date: Optional[date] = None
-    cart_discount_pct: Optional[float] = None
+    cart_discount_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
     extra_charges: Optional[Dict[str, float]] = None
     notes: Optional[str] = None
     terms: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
-    items: Optional[List[InvoiceItemIn]] = None
+    items: Optional[List[InvoiceItemIn]] = Field(default=None, min_length=1)
 
 
 class CreditNoteCreate(BaseModel):
@@ -257,11 +283,11 @@ class CreditNoteCreate(BaseModel):
     credit_reason: str = "Goods Returned / Billing Adjustment"
     restore_stock: bool = True
     notes: str = ""
-    items: List[InvoiceItemIn]
+    items: List[InvoiceItemIn] = Field(min_length=1)
 
 
 class PaymentCreate(BaseModel):
-    amount: float
+    amount: float = Field(gt=0.0, le=1_000_000_000.0, allow_inf_nan=False)
     payment_date: date = Field(default_factory=date.today)
     payment_method: str = "UPI"
     reference_number: str = ""
@@ -297,6 +323,7 @@ class InvoiceOut(BaseModel):
     due_date: date
     subtotal: float
     discount_total: float
+    cart_discount_pct: float = 0.0
     tax_total: float
     cgst_total: float
     sgst_total: float
@@ -317,12 +344,16 @@ class InvoiceOut(BaseModel):
     items: List[InvoiceItemOut] = []
     payments: List[PaymentOut] = []
 
+    @field_serializer("created_at")
+    def _ser_created(self, v: datetime) -> str:
+        return _iso_utc(v)
+
     model_config = {"from_attributes": True}
 
 
 class RecurringScheduleCreate(BaseModel):
     client_id: int
-    frequency: str = "monthly"
+    frequency: FrequencyInput = "monthly"
     next_run_date: date = Field(default_factory=date.today)
     template_json: Dict[str, Any] = Field(default_factory=dict)
     is_active: bool = True
@@ -350,5 +381,9 @@ class AuditLogOut(BaseModel):
     entity_id: Optional[int] = None
     timestamp: datetime
     details_json: str
+
+    @field_serializer("timestamp")
+    def _ser_ts(self, v: datetime) -> str:
+        return _iso_utc(v)
 
     model_config = {"from_attributes": True}

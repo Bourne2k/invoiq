@@ -68,10 +68,17 @@ export const InvoicePreview: React.FC<Props> = ({
   const sgst = !zeroRated && isIntra ? taxTotal / 2 : 0;
   const igst = !zeroRated && !isIntra ? taxTotal : 0;
 
+  const isDeductionKey = (key: string) => {
+    const spec = config.extra_charge_fields?.find((f) => f.key === key);
+    if (spec) return Boolean(spec.is_deduction);
+    const k = key.toLowerCase();
+    return k.includes('deduction') || k === 'retainer_deduction' || k === 'advance_deduction' || k === 'less_advance';
+  };
+
   let extraSum = 0;
   Object.entries(extraCharges).forEach(([k, v]) => {
     const val = Number(v || 0);
-    if (k.toLowerCase().includes('deduction') || k.toLowerCase().includes('retainer')) {
+    if (isDeductionKey(k)) {
       extraSum -= Math.abs(val);
     } else {
       extraSum += val;
@@ -162,11 +169,38 @@ export const InvoicePreview: React.FC<Props> = ({
         <div className="py-2 space-y-1 border-b border-dashed border-slate-300">
           <div className="flex justify-between"><span>Subtotal</span><span>{formatINR(subtotal, curr)}</span></div>
           {discountTotal > 0 && <div className="flex justify-between text-emerald-700"><span>Discount</span><span>-{formatINR(discountTotal, curr)}</span></div>}
-          <div className="flex justify-between"><span>Tax</span><span>{formatINR(taxTotal, curr)}</span></div>
+          {supplyType === 'export_lut' ? (
+            <div className="flex justify-between text-blue-700"><span>GST (LUT 0%)</span><span>{formatINR(0, curr)}</span></div>
+          ) : supplyType === 'exempt' ? (
+            <div className="flex justify-between text-slate-500"><span>Tax (Exempt)</span><span>{formatINR(0, curr)}</span></div>
+          ) : isIntra ? (
+            <>
+              <div className="flex justify-between"><span>CGST</span><span>{formatINR(cgst, curr)}</span></div>
+              <div className="flex justify-between"><span>SGST</span><span>{formatINR(sgst, curr)}</span></div>
+            </>
+          ) : (
+            <div className="flex justify-between"><span>IGST</span><span>{formatINR(igst, curr)}</span></div>
+          )}
+          {Object.entries(extraCharges).map(([k, v]) =>
+            v ? (
+              <div key={k} className="flex justify-between">
+                <span className="capitalize">{k.replace(/_/g, ' ')}</span>
+                <span>{isDeductionKey(k) ? `-${formatINR(Math.abs(Number(v)), curr)}` : formatINR(Number(v), curr)}</span>
+              </div>
+            ) : null
+          )}
+          {tdsAmt > 0 && (
+            <div className="flex justify-between text-amber-700"><span>TDS ({tdsPct}%)</span><span>-{formatINR(tdsAmt, curr)}</span></div>
+          )}
           <div className="flex justify-between font-bold text-sm pt-1 border-t border-slate-200">
             <span>TOTAL</span><span>{formatINR(grandTotal, curr)}</span>
           </div>
         </div>
+        {supplyType === 'export_lut' && (
+          <div className="pt-2 text-[9px] text-center text-blue-800 border-b border-dashed border-slate-300 pb-2">
+            Export under LUT (0% GST){business.lut_arn ? ` · ARN: ${business.lut_arn}` : ''}
+          </div>
+        )}
         {hasRealUpi && (
           <div className="pt-3 flex flex-col items-center text-center">
             <div className="p-1.5 border border-slate-300 rounded bg-white">
@@ -176,7 +210,13 @@ export const InvoicePreview: React.FC<Props> = ({
                 <QrCode className="w-16 h-16 text-slate-300 animate-pulse" />
               )}
             </div>
-            <div className="text-[10px] text-slate-600 mt-1.5">Scan real UPI QR ({business.upi_id})</div>
+            <div className="text-[10px] text-slate-600 mt-1.5 break-all">Scan UPI QR ({business.upi_id})</div>
+          </div>
+        )}
+        {(notes || terms) && (
+          <div className="pt-2 mt-2 border-t border-dashed border-slate-300 text-[9px] text-slate-500 text-center space-y-0.5">
+            {notes && <div>{notes}</div>}
+            {terms && <div>{terms}</div>}
           </div>
         )}
       </div>
@@ -265,30 +305,30 @@ export const InvoicePreview: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Items Table */}
-      <div className="px-6 py-4">
-        <table className="w-full text-left border-collapse">
+      {/* Items Table (scrollable on narrow split panes so 7 columns never clip) */}
+      <div className="px-4 py-3.5 iq-table-wrap">
+        <table className="w-full text-[11px] text-left border-collapse">
           <thead>
-            <tr className="border-b border-slate-200 text-[10px] uppercase text-slate-500">
-              <th className="py-2 pr-2">Item</th>
-              <th className="py-2 px-2">{config.tax_code_label}</th>
-              <th className="py-2 px-2 text-right">Qty</th>
-              <th className="py-2 px-2 text-right">Rate</th>
-              <th className="py-2 px-2 text-right">Disc%</th>
-              <th className="py-2 px-2 text-right">Tax%</th>
-              <th className="py-2 pl-2 text-right">Total</th>
+            <tr className="border-b border-slate-200 text-[9.5px] uppercase text-slate-500">
+              <th className="py-1.5 pr-1.5">Item</th>
+              <th className="py-1.5 px-1">{config.tax_code_label}</th>
+              <th className="py-1.5 px-1 text-right">Qty</th>
+              <th className="py-1.5 px-1 text-right">Rate</th>
+              <th className="py-1.5 px-1 text-right">Disc</th>
+              <th className="py-1.5 px-1 text-right">Tax</th>
+              <th className="py-1.5 pl-1.5 text-right">Total</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-100">
+          <tbody className="divide-y divide-slate-100 tabular-nums">
             {computedLines.map((it, idx) => (
               <tr key={idx}>
-                <td className="py-2 pr-2 font-medium text-slate-800">{it.item_name || 'Untitled item'}</td>
-                <td className="py-2 px-2 text-slate-500">{it.hsn_sac_code || '-'}</td>
-                <td className="py-2 px-2 text-right">{it.quantity} {it.unit_label}</td>
-                <td className="py-2 px-2 text-right">{formatINR(it.unit_price, curr)}</td>
-                <td className="py-2 px-2 text-right">{it.discount_pct}%</td>
-                <td className="py-2 px-2 text-right">{it.effective_tax_rate}%</td>
-                <td className="py-2 pl-2 text-right font-semibold">{formatINR(it.line_total, curr)}</td>
+                <td className="py-2 pr-1.5 font-medium text-slate-800 max-w-[140px]">{it.item_name || 'Untitled item'}</td>
+                <td className="py-2 px-1 text-slate-500 whitespace-nowrap">{it.hsn_sac_code || '-'}</td>
+                <td className="py-2 px-1 text-right whitespace-nowrap">{it.quantity} {it.unit_label}</td>
+                <td className="py-2 px-1 text-right whitespace-nowrap">{formatINR(it.unit_price, curr)}</td>
+                <td className="py-2 px-1 text-right whitespace-nowrap">{it.discount_pct}%</td>
+                <td className="py-2 px-1 text-right whitespace-nowrap">{it.effective_tax_rate}%</td>
+                <td className="py-2 pl-1.5 text-right font-semibold whitespace-nowrap">{formatINR(it.line_total, curr)}</td>
               </tr>
             ))}
           </tbody>
@@ -356,9 +396,9 @@ export const InvoicePreview: React.FC<Props> = ({
           )}
           {Object.entries(extraCharges).map(([k, v]) =>
             v ? (
-              <div key={k} className="flex justify-between">
+              <div key={k} className={`flex justify-between ${isDeductionKey(k) ? 'text-amber-700' : ''}`}>
                 <span className="text-slate-500 capitalize">{k.replace(/_/g, ' ')}</span>
-                <span>{formatINR(v, curr)}</span>
+                <span>{isDeductionKey(k) ? `-${formatINR(Math.abs(Number(v)), curr)}` : formatINR(Number(v), curr)}</span>
               </div>
             ) : null
           )}
@@ -371,7 +411,7 @@ export const InvoicePreview: React.FC<Props> = ({
           </div>
           {curr !== (business.currency || 'INR').toUpperCase() && (
             <div className="text-right text-[10px] text-slate-500">
-              ≈ {formatINR(grandTotal * exchangeRate, business.currency)} in analytics base currency
+              ≈ {formatINR(grandTotal * exchangeRate, business.currency)} in {business.currency}
             </div>
           )}
         </div>

@@ -1,19 +1,47 @@
 import json
+import math
 import re
 from datetime import date, timedelta
 from typing import Dict, List, Optional
 from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from ..analytics.cache import bump_business_cache
 from ..auth import get_current_user
-from ..business_configs import SUPPORTED_CURRENCIES, get_business_config, validate_upi_id
+from ..business_configs import SUPPORTED_CURRENCIES, get_business_config, is_deduction_charge, validate_upi_id
 from ..database import get_db
 from ..models import AuditLog, BusinessProfile, CatalogItem, Client, Invoice, InvoiceItem, Payment, User
 from ..pdf_service import generate_invoice_pdf, generate_payment_qr_bytes
 from ..schemas import CreditNoteCreate, InvoiceCreate, InvoiceOut, InvoiceUpdate, PaymentCreate, PaymentOut
 
 router = APIRouter(prefix="/api/businesses/{business_id}/invoices", tags=["Invoices & Payments"])
+
+
+def _get_scoped_catalog_item(db: Session, business_id: int, catalog_item_id: Optional[int]) -> Optional[CatalogItem]:
+    if not catalog_item_id:
+        return None
+    cat = db.query(CatalogItem).filter(
+        CatalogItem.id == catalog_item_id, CatalogItem.business_id == business_id
+    ).first()
+    if not cat:
+        raise HTTPException(status_code=400, detail="Referenced catalog item does not belong to this workspace.")
+    return cat
+
+
+def _should_deduct_stock(cfg: dict, doc_type: str, status: str) -> bool:
+    return bool(cfg.get("auto_deduct_stock", False) and doc_type == "invoice" and status not in ("draft", "cancelled"))
+
+
+def _sync_parent_status(inv: Invoice, credited: float) -> None:
+    if inv.doc_type != "invoice" or inv.status in ("draft", "cancelled"):
+        return
+    if inv.amount_paid + credited >= inv.grand_total - 0.01:
+        inv.status = "credited" if inv.amount_paid <= 0.01 and credited > 0 else "paid"
+    elif inv.amount_paid > 0.01:
+        inv.status = "overdue" if inv.due_date < date.today() else "partial"
+    else:
+        inv.status = "overdue" if inv.due_date < date.today() else "sent"
 
 
 def _verify_biz(db: Session, business_id: int, user_id: int) -> BusinessProfile:
@@ -66,15 +94,26 @@ def _compute_totals(
         tax_total += tax_amt
         computed_items.append((it, eff_rate, line_total))
 
+    cfg = get_business_config(biz.business_type)
     extra_sum = 0.0
     for k, v in (extra_charges or {}).items():
-        val = float(v or 0.0)
-        if "deduction" in k.lower() or "retainer" in k.lower():
+        try:
+            val = float(v or 0.0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"Invalid numeric value for charge '{k}'.")
+        if not math.isfinite(val):
+            raise HTTPException(status_code=400, detail=f"Charge '{k}' must be a finite number.")
+        if is_deduction_charge(k, cfg):
             extra_sum -= abs(val)
         else:
             extra_sum += val
 
-    tds_pct = float((metadata or {}).get("tds_pct") or 0.0)
+    try:
+        tds_pct = float((metadata or {}).get("tds_pct") or 0.0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="TDS percentage must be a valid number.")
+    if not math.isfinite(tds_pct) or tds_pct < 0 or tds_pct > 100:
+        raise HTTPException(status_code=400, detail="TDS percentage must be between 0 and 100.")
     tds_deduction = (subtotal - item_discount_total) * (tds_pct / 100.0) if tds_pct > 0 else 0.0
 
     if zero_rated:
@@ -86,16 +125,20 @@ def _compute_totals(
         cgst_total = 0.0
         sgst_total = 0.0
         igst_total = round(tax_total, 2)
+        tax_total = igst_total
     else:
         is_intrastate = (biz.state_code or "24") == (client.state_code or "24") and (client.state_code != "96")
         if is_intrastate:
-            cgst_total = round(tax_total / 2.0, 2)
-            sgst_total = round(tax_total / 2.0, 2)
+            rounded_tax = round(tax_total, 2)
+            cgst_total = round(rounded_tax / 2.0, 2)
+            sgst_total = round(rounded_tax - cgst_total, 2)
             igst_total = 0.0
+            tax_total = rounded_tax
         else:
             cgst_total = 0.0
             sgst_total = 0.0
             igst_total = round(tax_total, 2)
+            tax_total = igst_total
 
     grand_total = max(0.0, round(subtotal - item_discount_total + tax_total + extra_sum - tds_deduction, 2))
     return {
@@ -111,16 +154,16 @@ def _compute_totals(
 
 
 def _get_credit_maps(db: Session, business_id: int):
-    """Return (credited_by_parent_id, inv_num_by_id) for quick hydration."""
+    """Return (credited_by_parent_id, inv_num_by_id), excluding cancelled Credit Notes."""
     rows = (
-        db.query(Invoice.id, Invoice.invoice_number, Invoice.doc_type, Invoice.parent_invoice_id, Invoice.grand_total)
+        db.query(Invoice.id, Invoice.invoice_number, Invoice.doc_type, Invoice.status, Invoice.parent_invoice_id, Invoice.grand_total)
         .filter(Invoice.business_id == business_id)
         .all()
     )
     num_map = {r.id: r.invoice_number for r in rows}
     credited_map: Dict[int, float] = {}
     for r in rows:
-        if r.doc_type == "credit_note" and r.parent_invoice_id:
+        if r.doc_type == "credit_note" and r.status != "cancelled" and r.parent_invoice_id:
             credited_map[r.parent_invoice_id] = round(credited_map.get(r.parent_invoice_id, 0.0) + float(r.grand_total or 0.0), 2)
     return credited_map, num_map
 
@@ -249,9 +292,16 @@ def create_invoice(
         raise HTTPException(status_code=404, detail="Client not found")
     if not payload.items:
         raise HTTPException(status_code=400, detail="Invoice must contain at least one line item")
+    if payload.status == "paid":
+        raise HTTPException(
+            status_code=400,
+            detail="Save the invoice as 'sent' and record a payment so cash flow and receipts stay accurate.",
+        )
 
-    inv_num = payload.invoice_number or _generate_invoice_number(db, biz, payload.doc_type)
+    inv_num = (payload.invoice_number or "").strip() or _generate_invoice_number(db, biz, payload.doc_type)
     due = payload.due_date or (payload.issue_date + timedelta(days=biz.default_payment_terms))
+    if due < payload.issue_date:
+        raise HTTPException(status_code=400, detail="Due date cannot be earlier than the issue date.")
     supply_type = payload.supply_type or "domestic"
     currency = (payload.currency or client.default_currency or biz.currency or "INR").upper()
     exchange_rate = float(payload.exchange_rate or 1.0)
@@ -279,6 +329,7 @@ def create_invoice(
         due_date=due,
         subtotal=calc["subtotal"],
         discount_total=calc["discount_total"],
+        cart_discount_pct=round(float(payload.cart_discount_pct or 0.0), 4),
         tax_total=calc["tax_total"],
         cgst_total=calc["cgst_total"],
         sgst_total=calc["sgst_total"],
@@ -293,22 +344,25 @@ def create_invoice(
         metadata_json=json.dumps(payload.metadata or {}),
     )
     db.add(inv)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=f"Invoice number '{inv_num}' already exists in this workspace.")
 
     cfg = get_business_config(biz.business_type)
-    deduct_stock = cfg.get("auto_deduct_stock", False) and payload.doc_type == "invoice" and status_val != "draft"
+    deduct_stock = _should_deduct_stock(cfg, payload.doc_type, status_val)
 
     for it_in, eff_rate, line_total in calc["computed_items"]:
         cost_snap = it_in.unit_cost_snapshot
-        if it_in.catalog_item_id:
-            cat_item = db.query(CatalogItem).filter(CatalogItem.id == it_in.catalog_item_id).first()
-            if cat_item:
-                if cost_snap is None:
-                    cost_snap = cat_item.unit_cost_cogs
-                if deduct_stock and cat_item.item_type in ("product", "part"):
-                    cat_item.stock_qty = max(0.0, cat_item.stock_qty - float(it_in.quantity))
+        cat_item = _get_scoped_catalog_item(db, business_id, it_in.catalog_item_id)
+        if cat_item:
+            if cost_snap is None:
+                cost_snap = float(cat_item.unit_cost_cogs or 0.0)
+            if deduct_stock and cat_item.item_type in ("product", "part"):
+                cat_item.stock_qty = max(0.0, round(cat_item.stock_qty - float(it_in.quantity), 2))
         if cost_snap is None:
-            cost_snap = round(float(it_in.unit_price) * 0.6, 2)
+            cost_snap = 0.0
 
         db.add(InvoiceItem(
             invoice_id=inv.id,
@@ -366,6 +420,8 @@ def issue_credit_note(
         raise HTTPException(status_code=404, detail="Original invoice not found")
     if parent.doc_type != "invoice":
         raise HTTPException(status_code=400, detail="Credit notes can only be issued against Tax Invoices")
+    if parent.status in ("draft", "cancelled"):
+        raise HTTPException(status_code=400, detail="Cannot issue a Credit Note against a draft or cancelled invoice.")
     if not payload.items:
         raise HTTPException(status_code=400, detail="Credit note must include at least one line item")
 
@@ -375,10 +431,11 @@ def issue_credit_note(
     calc = _compute_totals(
         biz, parent.client, payload.items, 0.0, {}, {}, supply_type=parent.supply_type or "domestic"
     )
-    if already_credited + calc["grand_total"] > parent.grand_total + 0.5:
+    remaining_creditable = round(parent.grand_total - already_credited, 2)
+    if calc["grand_total"] > remaining_creditable + 0.01:
         raise HTTPException(
             status_code=400,
-            detail=f"Credit note amount exceeds remaining creditable invoice value ({parent.grand_total - already_credited:,.2f}).",
+            detail=f"Credit note amount exceeds remaining creditable invoice value ({remaining_creditable:,.2f}).",
         )
 
     cn_num = _generate_invoice_number(db, biz, "credit_note")
@@ -415,15 +472,14 @@ def issue_credit_note(
     should_restore = payload.restore_stock and cfg.get("auto_deduct_stock", False)
     for it_in, eff_rate, line_total in calc["computed_items"]:
         cost_snap = it_in.unit_cost_snapshot
-        if it_in.catalog_item_id:
-            cat_item = db.query(CatalogItem).filter(CatalogItem.id == it_in.catalog_item_id).first()
-            if cat_item:
-                if cost_snap is None:
-                    cost_snap = cat_item.unit_cost_cogs
-                if should_restore and cat_item.item_type in ("product", "part"):
-                    cat_item.stock_qty = round(cat_item.stock_qty + float(it_in.quantity), 2)
+        cat_item = _get_scoped_catalog_item(db, business_id, it_in.catalog_item_id)
+        if cat_item:
+            if cost_snap is None:
+                cost_snap = float(cat_item.unit_cost_cogs or 0.0)
+            if should_restore and cat_item.item_type in ("product", "part"):
+                cat_item.stock_qty = round(cat_item.stock_qty + float(it_in.quantity), 2)
         if cost_snap is None:
-            cost_snap = round(float(it_in.unit_price) * 0.6, 2)
+            cost_snap = 0.0
         db.add(InvoiceItem(
             invoice_id=cn.id,
             catalog_item_id=it_in.catalog_item_id,
@@ -617,21 +673,55 @@ def update_invoice(
     )
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
+    if inv.doc_type == "credit_note":
+        raise HTTPException(status_code=400, detail="Credit notes are immutable. Delete and reissue if needed.")
 
-    if payload.status is not None:
-        inv.status = payload.status
+    credited_map, num_map = _get_credit_maps(db, business_id)
+    credited = credited_map.get(inv.id, 0.0)
+    pricing_touched = any(
+        getattr(payload, field) is not None
+        for field in ("client_id", "supply_type", "cart_discount_pct", "extra_charges", "metadata", "items")
+    )
+    if pricing_touched and credited > 0.01:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot edit amounts on an invoice that already has active Credit Notes. Delete the Credit Note first.",
+        )
+
+    cfg = get_business_config(biz.business_type)
+    was_deducted = _should_deduct_stock(cfg, inv.doc_type, inv.status)
+    old_items_snapshot = [(it.catalog_item_id, float(it.quantity)) for it in inv.items]
+
+    base_curr = (biz.currency or "INR").upper()
+    if payload.client_id is not None and payload.client_id != inv.client_id:
+        new_client = db.query(Client).filter(Client.id == payload.client_id, Client.business_id == business_id).first()
+        if not new_client:
+            raise HTTPException(status_code=404, detail="Client not found")
+        inv.client_id = new_client.id
+        inv.client = new_client
+
     if payload.doc_type is not None:
         inv.doc_type = payload.doc_type
     if payload.supply_type is not None:
         inv.supply_type = payload.supply_type
     if payload.currency is not None:
-        inv.currency = payload.currency.upper()
+        new_curr = payload.currency.upper()
+        old_curr = (inv.currency or base_curr).upper()
+        inv.currency = new_curr
+        if new_curr == base_curr:
+            inv.exchange_rate = 1.0
+        elif new_curr != old_curr and payload.exchange_rate is None:
+            base_def = float(SUPPORTED_CURRENCIES.get(base_curr, {}).get("default_rate", 1.0))
+            inv.exchange_rate = round(float(SUPPORTED_CURRENCIES.get(new_curr, {}).get("default_rate", 1.0)) / base_def, 4)
     if payload.exchange_rate is not None and payload.exchange_rate > 0:
-        inv.exchange_rate = payload.exchange_rate
+        inv.exchange_rate = 1.0 if (inv.currency or base_curr).upper() == base_curr else payload.exchange_rate
+
     if payload.issue_date is not None:
         inv.issue_date = payload.issue_date
     if payload.due_date is not None:
         inv.due_date = payload.due_date
+    if inv.due_date < inv.issue_date:
+        raise HTTPException(status_code=400, detail="Due date cannot be earlier than the issue date.")
     if payload.notes is not None:
         inv.notes = payload.notes
     if payload.terms is not None:
@@ -640,23 +730,33 @@ def update_invoice(
         inv.metadata_json = json.dumps(payload.metadata)
     if payload.extra_charges is not None:
         inv.extra_charges_json = json.dumps(payload.extra_charges)
+    if payload.cart_discount_pct is not None:
+        inv.cart_discount_pct = round(float(payload.cart_discount_pct), 4)
+    if payload.status is not None:
+        if payload.status == "paid" and inv.amount_paid + credited < inv.grand_total - 0.01:
+            raise HTTPException(
+                status_code=400,
+                detail="Record a payment to mark this invoice paid so cash-flow reports stay accurate.",
+            )
+        inv.status = payload.status
 
-    if payload.items is not None:
-        client = inv.client
-        if payload.client_id and payload.client_id != inv.client_id:
-            client = db.query(Client).filter(Client.id == payload.client_id, Client.business_id == business_id).first()
-            if not client:
-                raise HTTPException(status_code=404, detail="Client not found")
-            inv.client_id = client.id
+    if pricing_touched:
+        items_source = payload.items if payload.items is not None else inv.items
+        eff_cart_disc = float(inv.cart_discount_pct or 0.0)
         calc = _compute_totals(
             biz,
-            client,
-            payload.items,
-            payload.cart_discount_pct or 0.0,
+            inv.client,
+            items_source,
+            eff_cart_disc,
             json.loads(inv.extra_charges_json or "{}"),
             json.loads(inv.metadata_json or "{}"),
             supply_type=inv.supply_type or "domestic",
         )
+        if calc["grand_total"] < inv.amount_paid - 0.01:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Updated total ({calc['grand_total']:,.2f}) cannot be less than amount already paid ({inv.amount_paid:,.2f}).",
+            )
         inv.subtotal = calc["subtotal"]
         inv.discount_total = calc["discount_total"]
         inv.tax_total = calc["tax_total"]
@@ -665,26 +765,79 @@ def update_invoice(
         inv.igst_total = calc["igst_total"]
         inv.grand_total = calc["grand_total"]
 
-        db.query(InvoiceItem).filter(InvoiceItem.invoice_id == inv.id).delete()
-        for it_in, eff_rate, line_total in calc["computed_items"]:
-            cost_snap = it_in.unit_cost_snapshot if it_in.unit_cost_snapshot is not None else round(it_in.unit_price * 0.6, 2)
-            db.add(InvoiceItem(
-                invoice_id=inv.id,
-                catalog_item_id=it_in.catalog_item_id,
-                item_name=it_in.item_name,
-                description=it_in.description,
-                hsn_sac_code=it_in.hsn_sac_code,
-                item_category=it_in.item_category,
-                quantity=it_in.quantity,
-                unit_label=it_in.unit_label,
-                unit_price=it_in.unit_price,
-                unit_cost_snapshot=cost_snap,
-                discount_pct=it_in.discount_pct,
-                tax_rate=eff_rate,
-                line_total=line_total,
-                custom_fields_json=json.dumps(it_in.custom_fields_json or {}),
-            ))
+        if payload.items is not None:
+            # Revert previously deducted stock before replacing items
+            if was_deducted:
+                for old_cid, old_qty in old_items_snapshot:
+                    if old_cid:
+                        old_cat = db.query(CatalogItem).filter(
+                            CatalogItem.id == old_cid, CatalogItem.business_id == business_id
+                        ).first()
+                        if old_cat and old_cat.item_type in ("product", "part"):
+                            old_cat.stock_qty = round(old_cat.stock_qty + old_qty, 2)
 
+            db.query(InvoiceItem).filter(InvoiceItem.invoice_id == inv.id).delete()
+            new_deduct = _should_deduct_stock(cfg, inv.doc_type, inv.status)
+            for it_in, eff_rate, line_total in calc["computed_items"]:
+                cat_item = _get_scoped_catalog_item(db, business_id, it_in.catalog_item_id)
+                cost_snap = it_in.unit_cost_snapshot
+                if cat_item:
+                    if cost_snap is None:
+                        cost_snap = float(cat_item.unit_cost_cogs or 0.0)
+                    if new_deduct and cat_item.item_type in ("product", "part"):
+                        cat_item.stock_qty = max(0.0, round(cat_item.stock_qty - float(it_in.quantity), 2))
+                if cost_snap is None:
+                    cost_snap = 0.0
+                db.add(InvoiceItem(
+                    invoice_id=inv.id,
+                    catalog_item_id=it_in.catalog_item_id,
+                    item_name=it_in.item_name,
+                    description=it_in.description,
+                    hsn_sac_code=it_in.hsn_sac_code,
+                    item_category=it_in.item_category,
+                    quantity=it_in.quantity,
+                    unit_label=it_in.unit_label,
+                    unit_price=it_in.unit_price,
+                    unit_cost_snapshot=cost_snap,
+                    discount_pct=it_in.discount_pct,
+                    tax_rate=eff_rate,
+                    line_total=line_total,
+                    custom_fields_json=json.dumps(it_in.custom_fields_json or {}),
+                ))
+    else:
+        # Handle status-only stock transitions (e.g., draft -> sent or sent -> cancelled)
+        now_deduct = _should_deduct_stock(cfg, inv.doc_type, inv.status)
+        if was_deducted and not now_deduct:
+            for old_cid, old_qty in old_items_snapshot:
+                if old_cid:
+                    old_cat = db.query(CatalogItem).filter(
+                        CatalogItem.id == old_cid, CatalogItem.business_id == business_id
+                    ).first()
+                    if old_cat and old_cat.item_type in ("product", "part"):
+                        old_cat.stock_qty = round(old_cat.stock_qty + old_qty, 2)
+        elif not was_deducted and now_deduct:
+            for old_cid, old_qty in old_items_snapshot:
+                if old_cid:
+                    old_cat = db.query(CatalogItem).filter(
+                        CatalogItem.id == old_cid, CatalogItem.business_id == business_id
+                    ).first()
+                    if old_cat and old_cat.item_type in ("product", "part"):
+                        old_cat.stock_qty = max(0.0, round(old_cat.stock_qty - old_qty, 2))
+
+    _sync_parent_status(inv, credited)
+    db.add(AuditLog(
+        business_id=business_id,
+        user_id=current_user.id,
+        action="UPDATE_INVOICE",
+        entity_type=inv.doc_type,
+        entity_id=inv.id,
+        details_json=json.dumps({
+            "invoice_number": inv.invoice_number,
+            "status": inv.status,
+            "grand_total": inv.grand_total,
+            "currency": inv.currency,
+        }),
+    ))
     db.commit()
     db.refresh(inv)
     bump_business_cache(business_id)
@@ -711,6 +864,8 @@ def convert_quote_to_invoice(
         raise HTTPException(status_code=404, detail="Document not found")
     if inv.doc_type in ("invoice", "credit_note"):
         return _to_out(inv)
+    if inv.status == "cancelled":
+        raise HTTPException(status_code=400, detail="Cannot convert a cancelled quote or proforma.")
 
     orig_quote_date = inv.issue_date.isoformat()
     meta = {}
@@ -732,9 +887,11 @@ def convert_quote_to_invoice(
     if cfg.get("auto_deduct_stock", False):
         for it in inv.items:
             if it.catalog_item_id:
-                cat = db.query(CatalogItem).filter(CatalogItem.id == it.catalog_item_id).first()
+                cat = db.query(CatalogItem).filter(
+                    CatalogItem.id == it.catalog_item_id, CatalogItem.business_id == business_id
+                ).first()
                 if cat and cat.item_type in ("product", "part"):
-                    cat.stock_qty = max(0.0, cat.stock_qty - it.quantity)
+                    cat.stock_qty = max(0.0, round(cat.stock_qty - it.quantity, 2))
 
     db.add(AuditLog(
         business_id=business_id,
@@ -762,19 +919,29 @@ def record_payment(
     inv = db.query(Invoice).filter(Invoice.id == invoice_id, Invoice.business_id == business_id).first()
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    if inv.doc_type == "credit_note":
-        raise HTTPException(status_code=400, detail="Cannot record payment against a Credit Note")
-    if payload.amount <= 0:
-        raise HTTPException(status_code=400, detail="Payment amount must be positive")
+    if inv.doc_type != "invoice":
+        raise HTTPException(status_code=400, detail="Payments can only be recorded against finalized Tax Invoices.")
+    if inv.status in ("draft", "cancelled"):
+        raise HTTPException(status_code=400, detail=f"Cannot record payment on a {inv.status} invoice.")
+    if not math.isfinite(payload.amount) or payload.amount <= 0:
+        raise HTTPException(status_code=400, detail="Payment amount must be a positive finite number.")
 
     credited_map, _ = _get_credit_maps(db, business_id)
     credited = credited_map.get(inv.id, 0.0)
     net_due = max(0.0, round(inv.grand_total - credited, 2))
+    remaining = max(0.0, round(net_due - inv.amount_paid, 2))
+    if remaining <= 0.01:
+        raise HTTPException(status_code=400, detail="This invoice is already fully settled.")
+    if payload.amount > remaining + 0.01:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Payment ({payload.amount:,.2f}) exceeds remaining balance ({remaining:,.2f}).",
+        )
 
     pay = Payment(
         invoice_id=inv.id,
         business_id=business_id,
-        amount=round(payload.amount, 2),
+        amount=round(min(payload.amount, remaining), 2),
         payment_date=payload.payment_date,
         payment_method=payload.payment_method,
         reference_number=payload.reference_number,
@@ -782,11 +949,7 @@ def record_payment(
     )
     db.add(pay)
     inv.amount_paid = round(inv.amount_paid + pay.amount, 2)
-    if inv.amount_paid >= net_due - 0.01:
-        inv.status = "paid"
-        inv.amount_paid = net_due
-    else:
-        inv.status = "partial"
+    _sync_parent_status(inv, credited)
 
     db.add(AuditLog(
         business_id=business_id,
@@ -800,6 +963,44 @@ def record_payment(
     db.refresh(pay)
     bump_business_cache(business_id)
     return pay
+
+
+@router.delete("/{invoice_id}/payments/{payment_id}")
+def delete_payment(
+    business_id: int,
+    invoice_id: int,
+    payment_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _verify_biz(db, business_id, current_user.id)
+    inv = db.query(Invoice).filter(Invoice.id == invoice_id, Invoice.business_id == business_id).first()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    pay = db.query(Payment).filter(
+        Payment.id == payment_id, Payment.invoice_id == invoice_id, Payment.business_id == business_id
+    ).first()
+    if not pay:
+        raise HTTPException(status_code=404, detail="Payment record not found")
+
+    amt = float(pay.amount or 0.0)
+    db.delete(pay)
+    db.flush()
+    remaining_sum = sum(float(p.amount or 0.0) for p in db.query(Payment).filter(Payment.invoice_id == inv.id).all())
+    inv.amount_paid = round(max(0.0, remaining_sum), 2)
+    credited_map, _ = _get_credit_maps(db, business_id)
+    _sync_parent_status(inv, credited_map.get(inv.id, 0.0))
+    db.add(AuditLog(
+        business_id=business_id,
+        user_id=current_user.id,
+        action="VOID_PAYMENT",
+        entity_type="payment",
+        entity_id=inv.id,
+        details_json=json.dumps({"invoice_number": inv.invoice_number, "voided_amount": amt}),
+    ))
+    db.commit()
+    bump_business_cache(business_id)
+    return {"status": "deleted", "amount_paid": inv.amount_paid, "invoice_status": inv.status}
 
 
 @router.get("/{invoice_id}/pdf")
@@ -828,10 +1029,11 @@ def download_invoice_pdf(
         credited_amount=credited_map.get(inv.id, 0.0),
         parent_invoice_number=num_map.get(inv.parent_invoice_id) if inv.parent_invoice_id else None,
     )
+    safe_fname = re.sub(r'[^A-Za-z0-9._-]', '_', inv.invoice_number or "invoice")
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f"inline; filename={inv.invoice_number}.pdf"},
+        headers={"Content-Disposition": f'inline; filename="{safe_fname}.pdf"'},
     )
 
 
@@ -863,17 +1065,52 @@ def delete_invoice(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _verify_biz(db, business_id, current_user.id)
-    inv = db.query(Invoice).filter(Invoice.id == invoice_id, Invoice.business_id == business_id).first()
+    biz = _verify_biz(db, business_id, current_user.id)
+    inv = (
+        db.query(Invoice)
+        .options(joinedload(Invoice.items))
+        .filter(Invoice.id == invoice_id, Invoice.business_id == business_id)
+        .first()
+    )
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    linked_cn = db.query(Invoice).filter(Invoice.parent_invoice_id == inv.id).first()
+    linked_cn = db.query(Invoice).filter(Invoice.parent_invoice_id == inv.id, Invoice.status != "cancelled").first()
     if linked_cn:
         raise HTTPException(
             status_code=400,
             detail=f"Cannot delete invoice {inv.invoice_number} because Credit Note {linked_cn.invoice_number} references it. Delete the Credit Note first.",
         )
+
+    cfg = get_business_config(biz.business_type)
+    if _should_deduct_stock(cfg, inv.doc_type, inv.status):
+        for it in inv.items:
+            if it.catalog_item_id:
+                cat = db.query(CatalogItem).filter(
+                    CatalogItem.id == it.catalog_item_id, CatalogItem.business_id == business_id
+                ).first()
+                if cat and cat.item_type in ("product", "part"):
+                    cat.stock_qty = round(cat.stock_qty + float(it.quantity), 2)
+
+    parent_id = inv.parent_invoice_id if inv.doc_type == "credit_note" else None
+    inv_num = inv.invoice_number
+    doc_type = inv.doc_type
     db.delete(inv)
+    db.flush()
+
+    if parent_id:
+        parent = db.query(Invoice).filter(Invoice.id == parent_id, Invoice.business_id == business_id).first()
+        if parent:
+            credited_map, _ = _get_credit_maps(db, business_id)
+            _sync_parent_status(parent, credited_map.get(parent.id, 0.0))
+
+    db.add(AuditLog(
+        business_id=business_id,
+        user_id=current_user.id,
+        action="DELETE_INVOICE" if doc_type != "credit_note" else "DELETE_CREDIT_NOTE",
+        entity_type=doc_type,
+        entity_id=invoice_id,
+        details_json=json.dumps({"invoice_number": inv_num}),
+    ))
     db.commit()
     bump_business_cache(business_id)
     return {"status": "deleted"}

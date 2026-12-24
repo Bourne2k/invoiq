@@ -126,6 +126,7 @@ class Invoice(Base):
     due_date = Column(Date, default=date.today, nullable=False, index=True)
     subtotal = Column(Float, default=0.0, nullable=False)
     discount_total = Column(Float, default=0.0, nullable=False)
+    cart_discount_pct = Column(Float, default=0.0, nullable=False)
     tax_total = Column(Float, default=0.0, nullable=False)
     cgst_total = Column(Float, default=0.0, nullable=False)
     sgst_total = Column(Float, default=0.0, nullable=False)

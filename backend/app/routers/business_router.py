@@ -1,5 +1,6 @@
 import io
 import json
+import math
 from typing import Any, Dict, List
 from urllib.parse import quote
 
@@ -183,12 +184,34 @@ def update_business(
     if "bank_details" in data and data["bank_details"] is not None:
         data["bank_details"] = data["bank_details"].strip()
 
+    existing_goals = None
+    try:
+        old_cfg = json.loads(biz.config_json or "{}")
+        if isinstance(old_cfg, dict) and old_cfg.get("goals"):
+            existing_goals = old_cfg["goals"]
+    except Exception:
+        existing_goals = None
+
     if "config_json" in data and data["config_json"] is not None:
-        data["config_json"] = json.dumps(data["config_json"])
+        new_cfg = dict(data["config_json"])
+        if existing_goals and "goals" not in new_cfg:
+            new_cfg["goals"] = existing_goals
+        data["config_json"] = json.dumps(new_cfg)
     elif "business_type" in data and data["business_type"] != biz.business_type:
-        data["config_json"] = json.dumps(get_business_config(data["business_type"]))
+        new_cfg = dict(get_business_config(data["business_type"]))
+        if existing_goals:
+            new_cfg["goals"] = existing_goals
+        data["config_json"] = json.dumps(new_cfg)
     for k, v in data.items():
         setattr(biz, k, v)
+    db.add(AuditLog(
+        business_id=biz.id,
+        user_id=current_user.id,
+        action="UPDATE_BUSINESS",
+        entity_type="business_profile",
+        entity_id=biz.id,
+        details_json=json.dumps({"fields": sorted(data.keys())}),
+    ))
     db.commit()
     db.refresh(biz)
     bump_business_cache(biz.id)
@@ -247,7 +270,7 @@ def get_upi_qr_preview(
     payee_name = quote(biz.name[:40])
     txn_note = quote(f"Inv-{invoice_number[:24]}")
     upi_uri = f"upi://pay?pa={upi_handle}&pn={payee_name}&cu=INR&tn={txn_note}"
-    if getattr(biz, "upi_qr_lock_amount", True) and amount > 0:
+    if getattr(biz, "upi_qr_lock_amount", True) and math.isfinite(amount) and 0 < amount <= 1_000_000_000:
         upi_uri += f"&am={round(amount, 2):.2f}"
 
     qr = qrcode.QRCode(version=1, box_size=5, border=2)
@@ -275,10 +298,11 @@ def get_audit_logs(
     ).first()
     if not biz:
         raise HTTPException(status_code=404, detail="Business workspace not found")
+    safe_limit = max(1, min(200, int(limit or 50)))
     return (
         db.query(AuditLog)
         .filter(AuditLog.business_id == business_id)
         .order_by(AuditLog.timestamp.desc())
-        .limit(limit)
+        .limit(safe_limit)
         .all()
     )

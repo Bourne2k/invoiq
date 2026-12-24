@@ -1,8 +1,10 @@
 """PDF & Real UPI Payment QR Code Generator for InvoIQ (3 Switchable Themes + Credit Notes + Export LUT)."""
 import io
 import json
+import math
 from typing import Optional
 from urllib.parse import quote
+from xml.sax.saxutils import escape as xml_escape
 import qrcode
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -16,8 +18,19 @@ from reportlab.platypus import (
     Table,
     TableStyle,
 )
-from .business_configs import INDIAN_STATES, SUPPORTED_CURRENCIES, get_business_config, validate_upi_id
+from .business_configs import INDIAN_STATES, SUPPORTED_CURRENCIES, get_business_config, is_deduction_charge, validate_upi_id
 from .models import BusinessProfile, Client, Invoice
+
+
+def _esc(value: object) -> str:
+    """Safely escape user-supplied strings for ReportLab XML Paragraph markup."""
+    if value is None:
+        return ""
+    return xml_escape(str(value))
+
+
+def _esc_br(value: object) -> str:
+    return _esc(value).replace("\n", "<br/>")
 
 
 def _hex_to_color(hex_str: str, fallback: str = "#1E3A8A"):
@@ -48,7 +61,7 @@ def generate_payment_qr_bytes(business: BusinessProfile, invoice: Invoice, credi
     payee_name = quote(business.name[:40])
     txn_note = quote(f"Inv-{invoice.invoice_number}")
     upi_uri = f"upi://pay?pa={upi_handle}&pn={payee_name}&cu=INR&tn={txn_note}"
-    if getattr(business, "upi_qr_lock_amount", True) and balance > 0:
+    if getattr(business, "upi_qr_lock_amount", True) and math.isfinite(balance) and balance > 0:
         upi_uri += f"&am={balance:.2f}"
 
     qr = qrcode.QRCode(version=1, box_size=6, border=2)
@@ -126,27 +139,42 @@ def generate_invoice_pdf(
             "proforma": "PROFORMA INVOICE",
         }.get(invoice.doc_type, "TAX INVOICE")
 
+    tds_pct_raw = meta.get("tds_pct", 0)
+    try:
+        tds_pct = max(0.0, min(100.0, float(tds_pct_raw or 0.0)))
+    except (TypeError, ValueError):
+        tds_pct = 0.0
+    taxable_after_disc = max(0.0, float(invoice.subtotal or 0.0) - float(invoice.discount_total or 0.0))
+    tds_amt = round(taxable_after_disc * (tds_pct / 100.0), 2) if (tds_pct > 0 and not is_credit_note) else 0.0
+
     if chosen_theme == "compact_pos":
         s_center_b = ParagraphStyle("pos_cb", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10, alignment=1, leading=13)
         s_center = ParagraphStyle("pos_c", parent=styles["Normal"], fontName="Helvetica", fontSize=7.5, alignment=1, leading=10, textColor=slate_muted)
         s_small = ParagraphStyle("pos_s", parent=styles["Normal"], fontName="Helvetica", fontSize=7.5, leading=10)
         s_small_b = ParagraphStyle("pos_sb", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8, leading=10)
 
-        story.append(Paragraph(business.name.upper(), s_center_b))
+        story.append(Paragraph(_esc(business.name.upper()), s_center_b))
         if business.address:
-            story.append(Paragraph(business.address, s_center))
+            story.append(Paragraph(_esc_br(business.address), s_center))
         if business.gstin_or_tax_id:
-            story.append(Paragraph(f"GSTIN: {business.gstin_or_tax_id}", s_center))
+            story.append(Paragraph(f"GSTIN: {_esc(business.gstin_or_tax_id)}", s_center))
         story.append(Spacer(1, 3 * mm))
-        story.append(Paragraph(f"<b>{doc_title}</b>  #{invoice.invoice_number}", s_center))
-        story.append(Paragraph(f"Date: {invoice.issue_date} | Due: {invoice.due_date}", s_center))
-        story.append(Paragraph(f"Customer: {client.name}", s_center))
+        story.append(Paragraph(f"<b>{_esc(doc_title)}</b>  #{_esc(invoice.invoice_number)}", s_center))
+        story.append(Paragraph(f"Date: {_esc(invoice.issue_date)} | Due: {_esc(invoice.due_date)}", s_center))
+        story.append(Paragraph(f"Customer: {_esc(client.company_name or client.name)}", s_center))
+        if is_credit_note and parent_invoice_number:
+            story.append(Paragraph(f"Against: {_esc(parent_invoice_number)}", s_center))
+        if is_export_lut:
+            lut_line = "Export under LUT (0% GST)"
+            if getattr(business, "lut_arn", ""):
+                lut_line += f" | ARN: {_esc(business.lut_arn)}"
+            story.append(Paragraph(lut_line, s_center))
         story.append(Spacer(1, 3 * mm))
 
         rows = [[Paragraph("<b>Item</b>", s_small_b), Paragraph("<b>Qty</b>", s_small_b), Paragraph("<b>Amt</b>", s_small_b)]]
         for it in invoice.items:
             rows.append([
-                Paragraph(it.item_name[:26], s_small),
+                Paragraph(_esc((it.item_name or "")[:26]), s_small),
                 Paragraph(f"{it.quantity:g}", s_small),
                 Paragraph(f"{it.line_total:,.2f}", s_small),
             ])
@@ -164,17 +192,40 @@ def generate_invoice_pdf(
         story.append(Paragraph(f"Subtotal: {_fmt_currency(invoice.subtotal, currency)}", s_small))
         if invoice.discount_total > 0:
             story.append(Paragraph(f"Discount: -{_fmt_currency(invoice.discount_total, currency)}", s_small))
-        story.append(Paragraph(f"Tax: {_fmt_currency(invoice.tax_total, currency)}", s_small))
+        if is_export_lut:
+            story.append(Paragraph(f"GST (LUT 0%): {_fmt_currency(0.0, currency)}", s_small))
+        elif is_exempt:
+            story.append(Paragraph(f"Tax (Exempt): {_fmt_currency(0.0, currency)}", s_small))
+        elif invoice.cgst_total > 0 or invoice.sgst_total > 0:
+            story.append(Paragraph(f"CGST: {_fmt_currency(invoice.cgst_total, currency)}", s_small))
+            story.append(Paragraph(f"SGST: {_fmt_currency(invoice.sgst_total, currency)}", s_small))
+        elif invoice.igst_total > 0:
+            story.append(Paragraph(f"IGST: {_fmt_currency(invoice.igst_total, currency)}", s_small))
+        else:
+            story.append(Paragraph(f"Tax: {_fmt_currency(invoice.tax_total, currency)}", s_small))
+        for k, v in extra_charges.items():
+            if v:
+                lbl = _esc(k.replace("_", " ").title())
+                val_f = abs(float(v)) if is_deduction_charge(k, cfg) else float(v)
+                prefix = "-" if is_deduction_charge(k, cfg) else ""
+                story.append(Paragraph(f"{lbl}: {prefix}{_fmt_currency(val_f, currency)}", s_small))
+        if tds_amt > 0:
+            story.append(Paragraph(f"TDS ({tds_pct:g}%): -{_fmt_currency(tds_amt, currency)}", s_small))
         story.append(Paragraph(f"<b>TOTAL: {_fmt_currency(invoice.grand_total, currency)}</b>", s_small_b))
         if not is_credit_note:
             bal = max(0.0, invoice.grand_total - invoice.amount_paid - credited_amount)
-            story.append(Paragraph(f"Paid: {_fmt_currency(invoice.amount_paid, currency)} | Bal: {_fmt_currency(bal, currency)}", s_small))
+            cr_note = f" | Cr: -{_fmt_currency(credited_amount, currency)}" if credited_amount > 0 else ""
+            story.append(Paragraph(f"Paid: {_fmt_currency(invoice.amount_paid, currency)}{cr_note} | Bal: {_fmt_currency(bal, currency)}", s_small))
         story.append(Spacer(1, 3 * mm))
         if qr_flowable:
             qr_tbl = Table([[qr_flowable]], colWidths=[70 * mm])
             qr_tbl.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
             story.append(qr_tbl)
-            story.append(Paragraph(f"Scan UPI QR ({business.upi_id})", s_center))
+            story.append(Paragraph(f"Scan UPI QR ({_esc(business.upi_id)})", s_center))
+        if invoice.notes:
+            story.append(Paragraph(f"Notes: {_esc_br(invoice.notes)}", s_center))
+        if invoice.terms:
+            story.append(Paragraph(_esc_br(invoice.terms), s_center))
         story.append(Paragraph("Thank you for your business!", s_center))
         doc.build(story)
         return buf.getvalue()
@@ -189,20 +240,20 @@ def generate_invoice_pdf(
     s_right_b = ParagraphStyle("s_right_b", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10, alignment=2, textColor=primary, leading=14)
     s_th = ParagraphStyle("s_th", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, textColor=colors.white if not is_minimal else slate_dark, leading=11)
 
-    biz_info = f"<b>{business.name}</b><br/>{business.address or ''}<br/>State: {INDIAN_STATES.get(business.state_code, business.state_code)} ({business.state_code})"
+    biz_info = f"<b>{_esc(business.name)}</b><br/>{_esc_br(business.address or '')}<br/>State: {_esc(INDIAN_STATES.get(business.state_code, business.state_code))} ({_esc(business.state_code)})"
     if business.gstin_or_tax_id:
-        biz_info += f"<br/>GSTIN/Tax ID: {business.gstin_or_tax_id}"
+        biz_info += f"<br/>GSTIN/Tax ID: {_esc(business.gstin_or_tax_id)}"
     if is_export_lut and getattr(business, "lut_arn", ""):
-        biz_info += f"<br/>LUT ARN: {business.lut_arn}"
+        biz_info += f"<br/>LUT ARN: {_esc(business.lut_arn)}"
 
     inv_meta_right = (
-        f"<b>{doc_title}</b><br/>"
-        f"No: <b>{invoice.invoice_number}</b><br/>"
-        f"Issue Date: {invoice.issue_date}<br/>"
+        f"<b>{_esc(doc_title)}</b><br/>"
+        f"No: <b>{_esc(invoice.invoice_number)}</b><br/>"
+        f"Issue Date: {_esc(invoice.issue_date)}<br/>"
     )
     if not is_credit_note:
-        inv_meta_right += f"Due Date: {invoice.due_date}<br/>"
-    inv_meta_right += f"Status: {invoice.status.upper()}"
+        inv_meta_right += f"Due Date: {_esc(invoice.due_date)}<br/>"
+    inv_meta_right += f"Status: {_esc(invoice.status.upper())}"
 
     header_tbl = Table(
         [[Paragraph(biz_info, h_sub if not is_minimal else s_body), Paragraph(inv_meta_right, ParagraphStyle("hr", parent=h_sub if not is_minimal else s_body, alignment=2))]],
@@ -230,7 +281,7 @@ def generate_invoice_pdf(
     if is_export_lut:
         lut_text = "<b>SUPPLY MEANT FOR EXPORT OF SERVICES / GOODS UNDER BOND OR LETTER OF UNDERTAKING (LUT) WITHOUT PAYMENT OF INTEGRATED TAX (0% GST).</b>"
         if getattr(business, "lut_arn", ""):
-            lut_text += f" &nbsp; | &nbsp; <b>LUT ARN:</b> {business.lut_arn}"
+            lut_text += f" &nbsp; | &nbsp; <b>LUT ARN:</b> {_esc(business.lut_arn)}"
         lut_tbl = Table([[Paragraph(lut_text, ParagraphStyle("lut", parent=s_body, fontSize=8, textColor=colors.HexColor("#1E3A8A")))]], colWidths=[178 * mm])
         lut_tbl.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#EFF6FF")),
@@ -244,30 +295,30 @@ def generate_invoice_pdf(
         story.append(Spacer(1, 4 * mm))
 
     # Bill To + Document / Supply Metadata
-    bill_to = f"<b>{client.company_name or client.name}</b>"
+    bill_to = f"<b>{_esc(client.company_name or client.name)}</b>"
     if client.company_name and client.name:
-        bill_to += f"<br/>Attn: {client.name}"
+        bill_to += f"<br/>Attn: {_esc(client.name)}"
     if client.billing_address:
-        bill_to += f"<br/>{client.billing_address}"
+        bill_to += f"<br/>{_esc_br(client.billing_address)}"
     client_country = getattr(client, "country", "India") or "India"
     if client.state_code == "96" or client_country.lower() != "india":
-        bill_to += f"<br/>Country: {client_country} (Export / State Code 96)"
+        bill_to += f"<br/>Country: {_esc(client_country)} (Export / State Code 96)"
     else:
-        bill_to += f"<br/>State: {INDIAN_STATES.get(client.state_code, client.state_code)} ({client.state_code})"
+        bill_to += f"<br/>State: {_esc(INDIAN_STATES.get(client.state_code, client.state_code))} ({_esc(client.state_code)})"
     if client.tax_id:
-        bill_to += f"<br/>Tax ID/GSTIN: {client.tax_id}"
+        bill_to += f"<br/>Tax ID/GSTIN: {_esc(client.tax_id)}"
 
     meta_lines = []
     if is_credit_note:
         if parent_invoice_number:
-            meta_lines.append(f"<b>Against Invoice:</b> {parent_invoice_number}")
+            meta_lines.append(f"<b>Against Invoice:</b> {_esc(parent_invoice_number)}")
         if getattr(invoice, "credit_reason", ""):
-            meta_lines.append(f"<b>Credit Reason:</b> {invoice.credit_reason}")
+            meta_lines.append(f"<b>Credit Reason:</b> {_esc(invoice.credit_reason)}")
 
     for hf in cfg.get("header_fields", []):
         val = meta.get(hf["key"])
         if val not in (None, "", 0):
-            meta_lines.append(f"<b>{hf['label']}:</b> {val}")
+            meta_lines.append(f"<b>{_esc(hf['label'])}:</b> {_esc(val)}")
 
     if is_export_lut:
         supply_label = "Export under LUT (0% Zero-Rated)"
@@ -309,15 +360,15 @@ def generate_invoice_pdf(
         Paragraph("Amount", s_th),
     ]]
     for idx, it in enumerate(invoice.items, start=1):
-        desc_text = f"<b>{it.item_name}</b>"
+        desc_text = f"<b>{_esc(it.item_name)}</b>"
         if it.description:
-            desc_text += f"<br/><font size='7.5' color='#475569'>{it.description[:80]}</font>"
+            desc_text += f"<br/><font size='7.5' color='#475569'>{_esc(it.description[:120])}</font>"
         eff_tax = 0 if (is_export_lut or is_exempt) else it.tax_rate
         item_rows.append([
             Paragraph(str(idx), s_body),
             Paragraph(desc_text, s_body),
-            Paragraph(it.hsn_sac_code or "-", s_body),
-            Paragraph(f"{it.quantity:g} {it.unit_label}", s_right),
+            Paragraph(_esc(it.hsn_sac_code or "-"), s_body),
+            Paragraph(f"{it.quantity:g} {_esc(it.unit_label)}", s_right),
             Paragraph(f"{it.unit_price:,.2f}", s_right),
             Paragraph(f"{it.discount_pct:g}%", s_right),
             Paragraph(f"{eff_tax:g}%", s_right),
@@ -367,8 +418,14 @@ def generate_invoice_pdf(
 
     for k, v in extra_charges.items():
         if v:
-            lbl = k.replace("_", " ").title()
-            tot_rows.append([Paragraph(lbl, s_body), Paragraph(_fmt_currency(float(v), currency), s_right)])
+            lbl = _esc(k.replace("_", " ").title())
+            if is_deduction_charge(k, cfg):
+                tot_rows.append([Paragraph(lbl, s_body), Paragraph(f"-{_fmt_currency(abs(float(v)), currency)}", s_right)])
+            else:
+                tot_rows.append([Paragraph(lbl, s_body), Paragraph(_fmt_currency(float(v), currency), s_right)])
+
+    if tds_amt > 0:
+        tot_rows.append([Paragraph(f"TDS Withholding ({tds_pct:g}%)", s_body), Paragraph(f"-{_fmt_currency(tds_amt, currency)}", s_right)])
 
     grand_label = "<b>Total Credit Amount</b>" if is_credit_note else "<b>Grand Total</b>"
     tot_rows.append([Paragraph(grand_label, s_body_b), Paragraph(_fmt_currency(invoice.grand_total, currency), s_right_b)])
@@ -400,11 +457,11 @@ def generate_invoice_pdf(
         amt_note = f"Prefilled: {_fmt_currency(balance, currency)}" if getattr(business, "upi_qr_lock_amount", True) else "Enter amount in UPI app"
         qr_desc = (
             f"<b>Scan to Pay via UPI</b><br/>"
-            f"<font size='8' color='#475569'>UPI ID: <b>{business.upi_id}</b><br/>"
+            f"<font size='8' color='#475569'>UPI ID: <b>{_esc(business.upi_id)}</b><br/>"
             f"{amt_note}</font>"
         )
         if bank_text:
-            qr_desc += f"<br/><font size='7.5' color='#64748B'>Bank: {bank_text[:95]}</font>"
+            qr_desc += f"<br/><font size='7.5' color='#64748B'>Bank: {_esc(bank_text[:95])}</font>"
         left_block = Table([[qr_flowable, Paragraph(qr_desc, s_body)]], colWidths=[32 * mm, 64 * mm])
         left_block.setStyle(TableStyle([
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -419,7 +476,7 @@ def generate_invoice_pdf(
         cn_msg = (
             f"<b>Credit Note Adjustment</b><br/>"
             f"<font size='8' color='#475569'>This credit note reduces the receivable balance of "
-            f"{parent_invoice_number or 'the referenced invoice'} and adjusts GST liability accordingly.</font>"
+            f"{_esc(parent_invoice_number or 'the referenced invoice')} and adjusts GST liability accordingly.</font>"
         )
         left_block = Table([[Paragraph(cn_msg, s_body)]], colWidths=[96 * mm])
         left_block.setStyle(TableStyle([
@@ -432,7 +489,7 @@ def generate_invoice_pdf(
         ]))
     elif bank_text:
         wire_title = "International Wire / SWIFT & Bank Details" if currency != "INR" else "Bank Transfer (NEFT / IMPS) Details"
-        wire_msg = f"<b>{wire_title}</b><br/><font size='8' color='#475569'>{bank_text.replace(chr(10), '<br/>')}</font>"
+        wire_msg = f"<b>{wire_title}</b><br/><font size='8' color='#475569'>{_esc_br(bank_text)}</font>"
         left_block = Table([[Paragraph(wire_msg, s_body)]], colWidths=[96 * mm])
         left_block.setStyle(TableStyle([
             ("BOX", (0, 0), (-1, -1), 0.5, border_light),
@@ -452,11 +509,11 @@ def generate_invoice_pdf(
 
     if invoice.notes:
         story.append(Paragraph("<b>Notes</b>", s_label))
-        story.append(Paragraph(invoice.notes, s_body))
+        story.append(Paragraph(_esc_br(invoice.notes), s_body))
         story.append(Spacer(1, 3 * mm))
     if invoice.terms:
-        story.append(Paragraph("<b>Terms & Conditions</b>", s_label))
-        story.append(Paragraph(invoice.terms, s_body))
+        story.append(Paragraph("<b>Terms &amp; Conditions</b>", s_label))
+        story.append(Paragraph(_esc_br(invoice.terms), s_body))
 
     doc.build(story)
     return buf.getvalue()
