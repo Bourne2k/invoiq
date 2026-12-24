@@ -1,6 +1,6 @@
 # InvoIQ — Adaptive Multi-Business Invoicing & Deep Sales Intelligence Platform
 
-**InvoIQ** is a full-stack, config-driven multi-business invoicing and business intelligence web application built as a B.E. Computer Engineering capstone project at **LDRP Institute of Technology and Research, Gandhinagar** (2026–2027) by **Bhalodia Dev** (`24BECE30022`) and **Bachani Nisarg** (`24BECE30009`).
+**InvoIQ** is a full-stack, config-driven multi-business invoicing and business intelligence web application built as a B.E. Computer Engineering capstone project at **LDRP Institute of Technology and Research, Gandhinagar** (2026–2027) by **Bhalodia Dev**  and **Bachani Nisarg**.
 
 ---
 
