@@ -3,6 +3,8 @@ import { motion } from 'framer-motion';
 import {
   AlertTriangle,
   ArrowUpRight,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   DollarSign,
   Download,
@@ -46,77 +48,26 @@ interface Props {
 }
 
 const ForecastDot = (props: any) => {
-  const { cx, cy, payload } = props;
+  const { cx, cy, payload, activeMonth } = props;
   if (cx == null || cy == null || !payload?.is_forecast) return null;
-  return <circle cx={cx} cy={cy} r={4.5} fill="#0F766E" stroke="#FFFFFF" strokeWidth={2} />;
-};
-
-const ActualDot = (props: any) => {
-  const { cx, cy, payload } = props;
-  if (cx == null || cy == null || payload?.actual == null || !payload?.is_partial) return null;
-  return <circle cx={cx} cy={cy} r={4} fill="#FFFFFF" stroke="#1D4ED8" strokeWidth={2.5} />;
-};
-
-const ForecastTooltip = ({ active, payload, label, currency }: any) => {
-  if (!active || !payload?.length) return null;
-  const row = payload[0]?.payload;
-  const isForecast = Boolean(row?.is_forecast);
-  const isPartial = Boolean(row?.is_partial);
-
+  const isActive = activeMonth && payload.month === activeMonth;
   return (
-    <div className="bg-slate-900 text-white rounded-xl px-3.5 py-2.5 shadow-xl border border-slate-700 text-xs space-y-1.5 min-w-[210px]">
-      <div className="flex items-center justify-between gap-3 border-b border-slate-700/80 pb-1">
-        <span className="font-bold">{formatMonthLabel(label)}</span>
-        {isPartial && (
-          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
-            In Progress
-          </span>
-        )}
-        {isForecast && (
-          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300">
-            Projected
-          </span>
-        )}
-      </div>
-      {row?.actual != null && (
-        <div className="flex justify-between gap-4 tabular-nums">
-          <span className="text-blue-300">Net Revenue</span>
-          <span className="font-semibold">{formatWholeCurrency(row.actual, currency)}</span>
-        </div>
-      )}
-      {row?.collected != null && (
-        <div className="flex justify-between gap-4 tabular-nums">
-          <span className="text-emerald-300">Cash Collected</span>
-          <span className="font-semibold">{formatWholeCurrency(row.collected, currency)}</span>
-        </div>
-      )}
-      {row?.fitted != null && !isForecast && (
-        <div className="flex justify-between gap-4 tabular-nums">
-          <span className="text-slate-400">Trend Line</span>
-          <span className="font-medium text-slate-200">{formatWholeCurrency(row.fitted, currency)}</span>
-        </div>
-      )}
-      {row?.forecast != null && isForecast && (
-        <div className="flex justify-between gap-4 tabular-nums">
-          <span className="text-teal-300">Projected</span>
-          <span className="font-bold">{formatWholeCurrency(row.forecast, currency)}</span>
-        </div>
-      )}
-      {Array.isArray(row?.ci_band) && isForecast && (
-        <div className="flex justify-between gap-4 tabular-nums text-[11px] text-slate-300">
-          <span>Likely Range</span>
-          <span>
-            {formatCompactCurrency(row.ci_band[0], currency)} – {formatCompactCurrency(row.ci_band[1], currency)}
-          </span>
-        </div>
-      )}
-      {row?.invoice_count != null && (
-        <div className="text-[10px] text-slate-400 pt-0.5 border-t border-slate-800">
-          {row.invoice_count} invoice(s){isPartial ? ' • not yet complete' : ''}
-        </div>
-      )}
-    </div>
+    <circle
+      cx={cx}
+      cy={cy}
+      r={isActive ? 6 : 4}
+      fill="#0F766E"
+      stroke="#FFFFFF"
+      strokeWidth={isActive ? 2.5 : 1.75}
+    />
   );
+};
+
+const SelectedDot = (props: any) => {
+  const { cx, cy, payload, activeMonth } = props;
+  if (cx == null || cy == null || payload?.actual_full == null) return null;
+  if (!activeMonth || payload.month !== activeMonth) return null;
+  return <circle cx={cx} cy={cy} r={5} fill="#1D4ED8" stroke="#FFFFFF" strokeWidth={2.5} />;
 };
 
 export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
@@ -125,6 +76,7 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
   const [range, setRange] = useState<'all' | '12m' | '6m'>('all');
   const [showFit, setShowFit] = useState(true);
   const [showCollected, setShowCollected] = useState(true);
+  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -153,22 +105,34 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
   const forecast = bundle?.forecast;
   const anomalies = bundle?.anomalies;
 
-  const { chartData, anchorMonth, firstForecastMonth, lastForecastMonth, windowLabel } = useMemo(() => {
+  const { chartData, anchorMonth, firstForecastMonth, lastForecastMonth, windowLabel, mtdRow, defaultIdx } = useMemo(() => {
     const raw: any[] = forecast?.series || [];
-    const actualRows = raw.filter((r) => !r.is_forecast);
-    const forecastRows = raw.filter((r) => r.is_forecast);
-    const sliceCount = range === '6m' ? 6 : range === '12m' ? 12 : actualRows.length;
-    const slicedActuals = actualRows.slice(-sliceCount);
-    const combined = [...slicedActuals, ...forecastRows];
+    const partialRow = raw.find((r) => !r.is_forecast && r.is_partial) || null;
+    // Exclude the incomplete current month from the solid actual line so it never plunges vertically to ₹0
+    const completedRows = raw.filter((r) => !r.is_forecast && !r.is_partial);
+    const forecastRows = raw.filter((r) => r.is_forecast || r.is_forecast_overlay);
 
-    const anchor = forecast?.metrics?.anchor_month || slicedActuals[slicedActuals.length - 1]?.month || null;
+    const sliceCount = range === '6m' ? 6 : range === '12m' ? 12 : completedRows.length;
+    const slicedActuals = completedRows.slice(-sliceCount);
+    const combined = [...slicedActuals, ...forecastRows.filter((fr) => !slicedActuals.some((a) => a.month === fr.month))];
+
+    const anchor =
+      (forecast?.metrics?.anchor_month && slicedActuals.some((r) => r.month === forecast.metrics.anchor_month)
+        ? forecast.metrics.anchor_month
+        : slicedActuals[slicedActuals.length - 1]?.month) || null;
 
     const mapped = combined.map((row: any) => {
-      const isAnchor = anchor && row.month === anchor && !row.is_forecast;
+      const isAnchor = anchor && row.month === anchor && !row.is_forecast && !row.is_forecast_overlay;
       const inForecast = Boolean(row.is_forecast || row.is_forecast_overlay);
+      const isPartialOverlay = Boolean(row.is_forecast_overlay);
       return {
         ...row,
+        actual_full: !row.is_forecast && !row.is_partial ? row.actual : null,
+        collected_full: !row.is_forecast && !row.is_partial ? row.collected : null,
+        fitted_full: !row.is_forecast && !row.is_partial ? row.fitted : null,
         forecast_line: inForecast ? row.forecast : isAnchor ? row.actual : null,
+        is_forecast_point: inForecast,
+        is_mtd_overlay: isPartialOverlay,
         ci_band:
           inForecast && row.lower_bound != null && row.upper_bound != null
             ? [row.lower_bound, row.upper_bound]
@@ -178,14 +142,21 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
       };
     });
 
+    const defIdx = Math.max(0, slicedActuals.length - 1);
     return {
       chartData: mapped,
       anchorMonth: anchor,
       firstForecastMonth: forecastRows[0]?.month || anchor,
       lastForecastMonth: forecastRows[forecastRows.length - 1]?.month || null,
       windowLabel: range === '6m' ? '6-Month' : range === '12m' ? '12-Month' : `${slicedActuals.length}-Month`,
+      mtdRow: partialRow,
+      defaultIdx: defIdx,
     };
   }, [forecast, range]);
+
+  useEffect(() => {
+    setSelectedIdx(null);
+  }, [business.id, range]);
 
   if (loading && !bundle) return <DashboardSkeleton />;
   if (!overview || !forecast) {
@@ -195,6 +166,10 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
   const fm = forecast.metrics;
   const confTier: string = fm.confidence_tier || 'Moderate';
   const accuracyPct = Math.max(0, Math.round(100 - Number(fm.mape || 0)));
+  const activeIdx =
+    selectedIdx != null && selectedIdx >= 0 && selectedIdx < chartData.length ? selectedIdx : defaultIdx;
+  const activePoint = chartData[activeIdx] || null;
+  const activeMonth = activePoint?.month || null;
   const confBadgeClass =
     confTier === 'High'
       ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
@@ -458,7 +433,7 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
               </div>
 
               {/* Series Toggles */}
-              <div className="flex flex-wrap items-center gap-2 mb-3 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5 mb-3 text-[11px]">
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-50 text-blue-800 font-medium">
                   <span className="w-2.5 h-0.5 bg-blue-700 rounded" /> Net Revenue
                 </span>
@@ -482,16 +457,105 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
                       : 'bg-white text-slate-400 border-slate-200 line-through'
                   }`}
                 >
-                  <span className="w-2.5 h-0.5 bg-slate-500 rounded" /> Trend Line
+                  <span className="w-2.5 h-0.5 bg-slate-500 rounded" /> Trend
                 </button>
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-teal-50 text-teal-800 font-medium">
                   <span className="w-2.5 h-2.5 rounded-sm bg-teal-200 border border-teal-500" /> 3M Outlook
                 </span>
               </div>
 
-              <div className="h-[320px] w-full">
+              {/* Pinned Interactive Readout Strip — updates on tap/hover/stepper so zero chart pixels are ever covered */}
+              {activePoint && (
+                <div className="mb-3 rounded-xl bg-slate-900 text-white px-3 py-2.5 text-xs space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-bold whitespace-nowrap">{formatMonthLabel(activePoint.month)}</span>
+                      {activePoint.is_forecast_point ? (
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300 whitespace-nowrap">
+                          {activePoint.is_mtd_overlay ? 'Projected (MTD in progress)' : 'Projected'}
+                        </span>
+                      ) : activePoint.invoice_count != null ? (
+                        <span className="text-[10px] text-slate-400 whitespace-nowrap">
+                          {activePoint.invoice_count} inv
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedIdx(Math.max(0, activeIdx - 1))}
+                        disabled={activeIdx <= 0}
+                        className="p-1 rounded bg-white/10 hover:bg-white/20 disabled:opacity-30"
+                        aria-label="Previous month"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedIdx(Math.min(chartData.length - 1, activeIdx + 1))}
+                        disabled={activeIdx >= chartData.length - 1}
+                        className="p-1 rounded bg-white/10 hover:bg-white/20 disabled:opacity-30"
+                        aria-label="Next month"
+                      >
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-x-5 gap-y-1 tabular-nums text-[11px]">
+                    {activePoint.actual_full != null && (
+                      <div>
+                        <span className="text-blue-300 mr-1.5">Net</span>
+                        <span className="font-bold">{formatWholeCurrency(activePoint.actual_full, business.currency)}</span>
+                      </div>
+                    )}
+                    {activePoint.collected_full != null && showCollected && (
+                      <div>
+                        <span className="text-emerald-300 mr-1.5">Cash</span>
+                        <span className="font-bold">{formatWholeCurrency(activePoint.collected_full, business.currency)}</span>
+                      </div>
+                    )}
+                    {activePoint.fitted_full != null && showFit && (
+                      <div>
+                        <span className="text-slate-400 mr-1.5">Trend</span>
+                        <span className="font-medium text-slate-200">{formatWholeCurrency(activePoint.fitted_full, business.currency)}</span>
+                      </div>
+                    )}
+                    {activePoint.is_forecast_point && activePoint.forecast != null && (
+                      <div>
+                        <span className="text-teal-300 mr-1.5">Forecast</span>
+                        <span className="font-bold">{formatWholeCurrency(activePoint.forecast, business.currency)}</span>
+                      </div>
+                    )}
+                    {activePoint.is_forecast_point && Array.isArray(activePoint.ci_band) && (
+                      <div>
+                        <span className="text-slate-400 mr-1.5">Range</span>
+                        <span className="text-slate-200">
+                          {formatCompactCurrency(activePoint.ci_band[0], business.currency)}–{formatCompactCurrency(activePoint.ci_band[1], business.currency)}
+                        </span>
+                      </div>
+                    )}
+                    {activePoint.is_mtd_overlay && (
+                      <div>
+                        <span className="text-amber-300 mr-1.5">MTD so far</span>
+                        <span className="font-semibold">{formatWholeCurrency(activePoint.actual ?? 0, business.currency)}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="h-[260px] sm:h-[300px] w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <ComposedChart data={chartData} margin={{ top: 10, right: 16, left: 4, bottom: 5 }}>
+                  <ComposedChart
+                    data={chartData}
+                    margin={{ top: 18, right: 12, left: 0, bottom: 4 }}
+                    onMouseMove={(state: any) => {
+                      if (typeof state?.activeTooltipIndex === 'number') setSelectedIdx(state.activeTooltipIndex);
+                    }}
+                    onClick={(state: any) => {
+                      if (typeof state?.activeTooltipIndex === 'number') setSelectedIdx(state.activeTooltipIndex);
+                    }}
+                  >
                     <defs>
                       <linearGradient id="actualGrad" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="5%" stopColor="#1D4ED8" stopOpacity={0.18} />
@@ -504,41 +568,48 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
                         x1={anchorMonth || firstForecastMonth}
                         x2={lastForecastMonth}
                         fill="#CCFBF1"
-                        fillOpacity={0.18}
+                        fillOpacity={0.22}
                       />
                     )}
                     <XAxis
                       dataKey="month"
-                      tick={{ fontSize: 11, fill: '#64748B' }}
+                      tick={{ fontSize: 10, fill: '#64748B' }}
                       tickFormatter={formatMonthLabel}
                       axisLine={{ stroke: '#CBD5E1' }}
                       tickLine={false}
-                      minTickGap={18}
+                      minTickGap={28}
+                      interval="preserveStartEnd"
                     />
                     <YAxis
-                      tick={{ fontSize: 11, fill: '#64748B' }}
+                      tick={{ fontSize: 10, fill: '#64748B' }}
                       tickFormatter={(v) => formatCompactCurrency(v, business.currency)}
                       axisLine={false}
                       tickLine={false}
-                      width={56}
+                      width={52}
                     />
-                    <Tooltip content={<ForecastTooltip currency={business.currency} />} />
+                    <Tooltip
+                      content={() => null}
+                      cursor={{ stroke: '#334155', strokeWidth: 1, strokeDasharray: '3 3', strokeOpacity: 0.55 }}
+                    />
                     {anchorMonth && (
                       <ReferenceLine
                         x={anchorMonth}
                         stroke="#64748B"
                         strokeDasharray="3 3"
-                        label={{ value: 'Projected →', position: 'insideTopRight', fontSize: 10, fill: '#475569' }}
+                        label={{ value: 'Forecast →', position: 'top', fontSize: 10, fill: '#0F766E', offset: 4 }}
                       />
+                    )}
+                    {activeMonth && (
+                      <ReferenceLine x={activeMonth} stroke="#1D4ED8" strokeOpacity={0.35} strokeWidth={1.5} />
                     )}
                     <Area
                       type="linear"
-                      dataKey="actual"
+                      dataKey="actual_full"
                       name="Net Revenue"
                       fill="url(#actualGrad)"
                       stroke="#1D4ED8"
-                      strokeWidth={2.5}
-                      dot={<ActualDot />}
+                      strokeWidth={2.25}
+                      dot={<SelectedDot activeMonth={activeMonth} />}
                       activeDot={{ r: 5, fill: '#1D4ED8', stroke: '#FFFFFF', strokeWidth: 2 }}
                       isAnimationActive={false}
                       connectNulls={false}
@@ -546,10 +617,10 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
                     {showCollected && (
                       <Line
                         type="linear"
-                        dataKey="collected"
+                        dataKey="collected_full"
                         name="Cash Received"
                         stroke="#059669"
-                        strokeWidth={2}
+                        strokeWidth={1.75}
                         dot={false}
                         activeDot={{ r: 4, fill: '#059669', stroke: '#FFFFFF', strokeWidth: 2 }}
                         isAnimationActive={false}
@@ -559,7 +630,7 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
                     {showFit && (
                       <Line
                         type="monotone"
-                        dataKey="fitted"
+                        dataKey="fitted_full"
                         name="Trend Line"
                         stroke="#94A3B8"
                         strokeWidth={1.75}
@@ -588,9 +659,9 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
                       dataKey="forecast_line"
                       name="3M Outlook"
                       stroke="#0F766E"
-                      strokeWidth={2.75}
+                      strokeWidth={2.5}
                       strokeDasharray="6 4"
-                      dot={<ForecastDot />}
+                      dot={<ForecastDot activeMonth={activeMonth} />}
                       activeDot={{ r: 6, fill: '#0F766E', stroke: '#FFFFFF', strokeWidth: 2 }}
                       isAnimationActive={false}
                       connectNulls={true}
@@ -598,6 +669,15 @@ export const DashboardPage: React.FC<Props> = ({ business, onNavigate }) => {
                   </ComposedChart>
                 </ResponsiveContainer>
               </div>
+              {mtdRow && (
+                <div className="mt-2.5 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200/80 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                  <span>
+                    <b className="text-slate-800">{formatMonthLabel(mtdRow.month)} (in progress):</b>{' '}
+                    {formatWholeCurrency(mtdRow.actual, business.currency)} billed &middot; {mtdRow.invoice_count} inv
+                  </span>
+                  <span className="text-[10px] text-slate-500">Excluded from line so partial month doesn&apos;t look like a drop</span>
+                </div>
+              )}
               {confTier === 'Low (Volatile)' && (
                 <div className="mt-3 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex flex-wrap items-center justify-between gap-2">
                   <span className="flex items-center gap-2">

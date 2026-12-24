@@ -600,9 +600,54 @@ def compute_cashflow_deep(
 
     operational_alerts.sort(key=lambda a: 0 if a["severity"] == "critical" else 1)
 
+    # 4-bucket Cash Runway & Top Overdue Clients (instant "who to chase first" utility)
+    runway = {"past_due": 0.0, "days_0_30": 0.0, "days_31_60": 0.0, "days_61_90": 0.0}
+    overdue_by_client: Dict[int, Dict[str, Any]] = {}
+    if not inv_df.empty:
+        cname_map = dict(zip(clients_df["id"], clients_df["company_name"])) if not clients_df.empty else {}
+        for _, r in inv_df.iterrows():
+            bal = float(r["balance"])
+            if bal <= 0.5:
+                continue
+            due_d = r["due_date"].date()
+            c_diff = (due_d - today).days
+            if c_diff < 0:
+                runway["past_due"] += bal
+                cid = int(r["client_id"])
+                entry = overdue_by_client.setdefault(
+                    cid,
+                    {
+                        "client_id": cid,
+                        "company_name": str(cname_map.get(cid, f"Client #{cid}")),
+                        "overdue_amount": 0.0,
+                        "invoice_count": 0,
+                        "max_days_overdue": 0,
+                    },
+                )
+                entry["overdue_amount"] += bal
+                entry["invoice_count"] += 1
+                entry["max_days_overdue"] = max(entry["max_days_overdue"], abs(c_diff))
+            elif c_diff <= 30:
+                runway["days_0_30"] += bal
+            elif c_diff <= 60:
+                runway["days_31_60"] += bal
+            elif c_diff <= 90:
+                runway["days_61_90"] += bal
+
+    top_overdue_clients = sorted(
+        [
+            {**e, "overdue_amount": round(e["overdue_amount"], 2)}
+            for e in overdue_by_client.values()
+        ],
+        key=lambda x: x["overdue_amount"],
+        reverse=True,
+    )[:3]
+
     return {
         "currency": biz.currency,
         "overdue_immediate_pool": round(overdue_immediate, 2),
+        "cash_runway": {k: round(v, 2) for k, v in runway.items()},
+        "top_overdue_clients": top_overdue_clients,
         "rolling_13_weeks": weeks,
         "total_13w_expected": round(sum(w["reliability_adjusted_inflow"] for w in weeks), 2),
         "profit_vs_cash": profit_vs_cash,

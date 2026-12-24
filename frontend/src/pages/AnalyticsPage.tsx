@@ -51,11 +51,11 @@ interface Props {
 type TabId = 'growth' | 'cashflow' | 'rfm' | 'profitability' | 'gstr1';
 
 const TABS: Array<{ id: TabId; label: string }> = [
-  { id: 'growth', label: 'Growth & Goals' },
+  { id: 'growth', label: 'Growth' },
   { id: 'cashflow', label: 'Cash Flow' },
-  { id: 'rfm', label: 'Clients (RFM & 80/20)' },
-  { id: 'profitability', label: 'Margins & Alerts' },
-  { id: 'gstr1', label: 'GST Reports' },
+  { id: 'rfm', label: 'Clients' },
+  { id: 'profitability', label: 'Margins' },
+  { id: 'gstr1', label: 'GST' },
 ];
 
 const SEG_COLORS: Record<string, string> = {
@@ -88,7 +88,7 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
     }
   }, [initialTab]);
   const [paretoMode, setParetoMode] = useState<'clients' | 'products'>('clients');
-  const [rfmFilter, setRfmFilter] = useState<'at_risk' | 'all'>('at_risk');
+  const [rfmFilter, setRfmFilter] = useState<string>('at_risk');
   const [gstrPeriod, setGstrPeriod] = useState<{ start?: string; end?: string }>({});
 
   const [growthHub, setGrowthHub] = useState<any>(null);
@@ -198,7 +198,13 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
   };
 
   const paretoData = pareto ? (paretoMode === 'clients' ? pareto.clients_pareto : pareto.products_pareto) : [];
-  const rfmRows = rfm ? (rfmFilter === 'all' ? rfm.clients : rfm.at_risk_high_value) : [];
+  const rfmRows = rfm
+    ? rfmFilter === 'all'
+      ? rfm.clients
+      : rfmFilter === 'at_risk'
+      ? rfm.at_risk_high_value
+      : rfm.clients.filter((c: any) => c.segment === rfmFilter)
+    : [];
 
   const renderEmptyState = (title: string, desc: string) => (
     <div className="card p-8 md:p-10 text-center space-y-4">
@@ -266,7 +272,7 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                 tabIndex={selected ? 0 : -1}
                 key={t.id}
                 onClick={() => selectTab(t.id)}
-                className={`iq-tab relative shrink-0 px-3.5 py-2.5 text-xs font-semibold transition-colors ${
+                className={`iq-tab relative shrink-0 px-3 sm:px-3.5 py-2.5 text-xs font-semibold transition-colors ${
                   selected ? 'text-blue-700' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
@@ -353,22 +359,77 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                     Expected: {formatWholeCurrency(cashflowDeep.total_13w_expected, business.currency)}
                   </span>
                 </div>
-                <p className="text-xs text-slate-500 mb-4">
+                <p className="text-xs text-slate-500 mb-3">
                   Official due dates vs. expected arrival based on client payment history
                 </p>
-                <div className="h-[260px]">
+                {cashflowDeep.cash_runway && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3.5 tabular-nums">
+                    {[
+                      { label: 'Past Due Now', val: cashflowDeep.cash_runway.past_due, cls: 'bg-amber-50 border-amber-200 text-amber-900' },
+                      { label: 'Next 30d', val: cashflowDeep.cash_runway.days_0_30, cls: 'bg-blue-50 border-blue-200 text-blue-900' },
+                      { label: '31–60d', val: cashflowDeep.cash_runway.days_31_60, cls: 'bg-slate-50 border-slate-200 text-slate-800' },
+                      { label: '61–90d', val: cashflowDeep.cash_runway.days_61_90, cls: 'bg-slate-50 border-slate-200 text-slate-800' },
+                    ].map((b) => (
+                      <div key={b.label} className={`rounded-lg border px-2.5 py-1.5 ${b.cls}`}>
+                        <div className="text-[9.5px] font-bold uppercase opacity-75">{b.label}</div>
+                        <div className="text-xs font-extrabold mt-0.5">{formatCompactCurrency(b.val, business.currency)}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="h-[240px]">
                   <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={cashflowDeep.rolling_13_weeks} margin={{ top: 6, right: 20, left: 4, bottom: 0 }}>
+                    <BarChart data={cashflowDeep.rolling_13_weeks} margin={{ top: 6, right: 10, left: 0, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                      <XAxis dataKey="week_label" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(s) => String(s).split(' ')[0]} interval={0} tickLine={false} padding={{ left: 4, right: 8 }} />
-                      <YAxis tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={54} />
-                      <Tooltip formatter={(v: any) => formatWholeCurrency(Number(v), business.currency)} />
+                      <XAxis
+                        dataKey="week_label"
+                        tick={{ fontSize: 10, fill: '#64748B' }}
+                        tickFormatter={(s) => {
+                          const match = String(s).match(/\(([^)]+)\)/);
+                          return match ? match[1] : String(s).split(' ')[0];
+                        }}
+                        interval="preserveStartEnd"
+                        minTickGap={28}
+                        tickLine={false}
+                      />
+                      <YAxis tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={52} />
+                      <Tooltip
+                        wrapperStyle={{ pointerEvents: 'none', maxWidth: '72vw', fontSize: '11px' }}
+                        formatter={(v: any) => formatWholeCurrency(Number(v), business.currency)}
+                      />
                       <Legend wrapperStyle={{ fontSize: 11 }} />
                       <Bar dataKey="contractual_inflow" name="Official Due" fill="#CBD5E1" radius={[3, 3, 0, 0]} />
                       <Bar dataKey="reliability_adjusted_inflow" name="Expected" fill="#2563EB" radius={[3, 3, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
+                {cashflowDeep.top_overdue_clients?.length > 0 && (
+                  <div className="mt-3 pt-3 border-t border-slate-100 space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Top Overdue — Chase First</div>
+                    {cashflowDeep.top_overdue_clients.map((c: any) => (
+                      <div key={c.client_id} className="flex items-center justify-between gap-2 text-xs py-1">
+                        <div className="min-w-0 truncate">
+                          <span className="font-semibold text-slate-900">{c.company_name}</span>
+                          <span className="text-[10px] text-slate-400 ml-1.5">
+                            {c.invoice_count} inv &middot; {c.max_days_overdue}d late
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                          <span className="font-bold text-amber-700">{formatWholeCurrency(c.overdue_amount, business.currency)}</span>
+                          {onNavigate && (
+                            <button
+                              type="button"
+                              onClick={() => onNavigate('invoices', { status: 'overdue', q: c.company_name })}
+                              className="text-[10.5px] font-bold text-blue-700 hover:underline whitespace-nowrap"
+                            >
+                              Chase →
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="card p-5">
@@ -378,11 +439,12 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                 </p>
                 <div className="h-[260px]">
                   <ResponsiveContainer width="100%" height="100%">
-                    <ComposedChart data={cashflowDeep.profit_vs_cash} margin={{ top: 6, right: 8, left: 4, bottom: 0 }}>
+                    <ComposedChart data={cashflowDeep.profit_vs_cash} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                      <XAxis dataKey="month" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={formatMonthLabel} tickLine={false} />
-                      <YAxis tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={54} />
+                      <XAxis dataKey="month" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={formatMonthLabel} interval="preserveStartEnd" minTickGap={28} tickLine={false} />
+                      <YAxis tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={52} />
                       <Tooltip
+                        wrapperStyle={{ pointerEvents: 'none', maxWidth: '72vw', fontSize: '11px' }}
                         labelFormatter={formatMonthLabel}
                         formatter={(v: any) => formatWholeCurrency(Number(v), business.currency)}
                       />
@@ -406,9 +468,10 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={cashflow.aging_buckets} margin={{ top: 6, right: 8, left: 4, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                      <XAxis dataKey="bucket" tick={{ fontSize: 11, fill: '#64748B' }} tickLine={false} />
-                      <YAxis tick={{ fontSize: 11, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={54} />
+                      <XAxis dataKey="bucket" tick={{ fontSize: 10, fill: '#64748B' }} interval="preserveStartEnd" minTickGap={14} tickLine={false} />
+                      <YAxis tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={52} />
                       <Tooltip
+                        wrapperStyle={{ pointerEvents: 'none', maxWidth: '72vw', fontSize: '11px' }}
                         formatter={(v: any, _n: any, props: any) => [
                           `${formatWholeCurrency(Number(v), business.currency)} (${props?.payload?.count || 0} inv)`,
                           'Outstanding',
@@ -528,27 +591,52 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                     text="Scores every client 1–5 on Recency (how recently they bought), Frequency (how often), and Monetary value (how much they spent). Higher total = healthier relationship."
                   />
                 </h3>
-                <p className="text-xs text-slate-500 mb-4">Recency, order frequency &amp; total spend (net of credit notes)</p>
-                <div className="h-[280px]">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={rfm.segment_summary} margin={{ top: 6, right: 8, left: 4, bottom: 8 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                      <XAxis dataKey="segment" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(s) => formatShortLabel(String(s), 12)} interval={0} tickLine={false} />
-                      <YAxis tick={{ fontSize: 11, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={54} />
-                      <Tooltip
-                        formatter={(v: any, _n: any, props: any) => [
-                          `${formatWholeCurrency(Number(v), business.currency)} (${props?.payload?.count || 0} clients)`,
-                          'Segment Revenue',
-                        ]}
-                      />
-                      <Bar dataKey="total_revenue" name="Segment Revenue" radius={[6, 6, 0, 0]}>
-                        {rfm.segment_summary.map((s: any) => (
-                          <Cell key={s.segment} fill={SEG_COLORS[s.segment] || '#3B82F6'} />
-                        ))}
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
+                <p className="text-xs text-slate-500 mb-4">Tap any segment to filter the client list below</p>
+                {(() => {
+                  const totalRev = rfm.segment_summary.reduce((acc: number, x: any) => acc + Number(x.total_revenue || 0), 0) || 1;
+                  const maxRev = Math.max(...rfm.segment_summary.map((x: any) => Number(x.total_revenue || 0)), 1);
+                  return (
+                    <div className="space-y-3">
+                      {rfm.segment_summary.map((s: any) => {
+                        const rev = Number(s.total_revenue || 0);
+                        const sharePct = (rev / totalRev) * 100;
+                        const barPct = (rev / maxRev) * 100;
+                        const color = SEG_COLORS[s.segment] || '#3B82F6';
+                        const active = rfmFilter === s.segment;
+                        return (
+                          <button
+                            type="button"
+                            key={s.segment}
+                            onClick={() => setRfmFilter(active ? 'all' : s.segment)}
+                            className={`w-full text-left p-2.5 -mx-1 rounded-xl border transition ${
+                              active ? 'bg-blue-50/70 border-blue-300 ring-1 ring-blue-200' : 'border-transparent hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: color }} />
+                                <span className="font-bold text-slate-900 truncate">{s.segment}</span>
+                                <span className="text-[10.5px] text-slate-400 shrink-0 tabular-nums">
+                                  {s.count} client{s.count === 1 ? '' : 's'}
+                                </span>
+                              </div>
+                              <div className="text-right tabular-nums shrink-0">
+                                <span className="font-bold text-slate-900">{formatCompactCurrency(rev, business.currency)}</span>
+                                <span className="text-[10.5px] text-slate-400 ml-1.5">{sharePct.toFixed(0)}%</span>
+                              </div>
+                            </div>
+                            <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                              <div
+                                className="h-full rounded-full transition-all duration-300"
+                                style={{ width: `${Math.max(rev > 0 ? 3 : 0, barPct)}%`, backgroundColor: color }}
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="card p-5">
@@ -557,10 +645,10 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                     Top Revenue Share (80/20)
                     <InfoTip
                       label="What is 80/20 Pareto?"
-                      text="Usually ~20% of clients or items generate ~80% of sales. The amber dashed line marks 80% cumulative revenue so you can spot over-reliance quickly."
+                      text="Usually ~20% of clients or items generate ~80% of sales. The amber badge/line marks the 80% cumulative revenue threshold so you can spot over-reliance quickly."
                     />
                   </h3>
-                  <div className="flex bg-slate-100 rounded-lg p-0.5 text-[11px] font-semibold">
+                  <div className="flex bg-slate-100 rounded-lg p-0.5 text-[11px] font-semibold shrink-0">
                     <button
                       type="button"
                       onClick={() => setParetoMode('clients')}
@@ -577,8 +665,49 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                     </button>
                   </div>
                 </div>
-                <p className="text-xs text-slate-500 mb-4">Revenue bars vs. cumulative % curve (dashed line marks 80%)</p>
-                <div className="h-[280px]">
+                <p className="text-xs text-slate-500 mb-4">Top contributors &amp; cumulative share (amber marks 80%)</p>
+
+                {/* Mobile: crisp ranked horizontal rows (zero angled/clumped X-axis text) */}
+                <div className="md:hidden space-y-2.5">
+                  {(() => {
+                    const top = paretoData.slice(0, 8);
+                    const maxP = Math.max(...top.map((d: any) => Number(d.revenue || 0)), 1);
+                    return top.map((d: any, idx: number) => {
+                      const pct = (Number(d.revenue || 0) / maxP) * 100;
+                      const cum = Number(d.cum_pct || 0);
+                      const inTop80 = idx === 0 || Number(top[idx - 1]?.cum_pct || 0) < 80;
+                      return (
+                        <div key={`${d.label}-${idx}`} className="space-y-1">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-slate-800 truncate min-w-0">
+                              <span className="text-slate-400 mr-1">{idx + 1}.</span>
+                              {d.label}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                              <span className="font-bold text-slate-900">{formatCompactCurrency(Number(d.revenue || 0), business.currency)}</span>
+                              <span
+                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                  inTop80 ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                {cum.toFixed(0)}%
+                              </span>
+                            </div>
+                          </div>
+                          <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${inTop80 ? 'bg-blue-900' : 'bg-slate-400'}`}
+                              style={{ width: `${Math.max(2, pct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+
+                {/* Desktop: classic dual-axis Pareto curve */}
+                <div className="hidden md:block h-[280px]">
                   <ResponsiveContainer width="100%" height="100%">
                     <ComposedChart data={paretoData.slice(0, 8)} margin={{ top: 6, right: 8, left: 4, bottom: 8 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
@@ -595,6 +724,7 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                       <YAxis yAxisId="left" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={54} />
                       <YAxis yAxisId="right" orientation="right" domain={[0, 100]} ticks={[0, 20, 40, 60, 80, 100]} tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => `${v}%`} axisLine={false} tickLine={false} width={40} />
                       <Tooltip
+                        wrapperStyle={{ pointerEvents: 'none', maxWidth: '72vw', fontSize: '11px' }}
                         formatter={(value: any, name: string) =>
                           name.includes('%')
                             ? [`${Number(value).toFixed(1)}%`, name]
@@ -614,9 +744,13 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
             <div className="card p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <h3 className="font-bold text-sm text-slate-900">
-                  {rfmFilter === 'at_risk' ? 'Actionable Retention List (At-Risk & Hibernating High-Value)' : `All Scored Clients (${rfm.clients.length})`}
+                  {rfmFilter === 'at_risk'
+                    ? 'Retention List (At-Risk High-Value)'
+                    : rfmFilter === 'all'
+                    ? `All Scored Clients (${rfm.clients.length})`
+                    : `${rfmFilter} Clients (${rfmRows.length})`}
                 </h3>
-                <div className="flex bg-slate-100 rounded-lg p-0.5 text-[11px] font-semibold">
+                <div className="flex flex-wrap items-center bg-slate-100 rounded-lg p-0.5 text-[11px] font-semibold">
                   <button
                     type="button"
                     onClick={() => setRfmFilter('at_risk')}
@@ -629,8 +763,13 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                     onClick={() => setRfmFilter('all')}
                     className={`px-3 py-1 rounded-md ${rfmFilter === 'all' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'}`}
                   >
-                    All Clients ({rfm.clients.length})
+                    All ({rfm.clients.length})
                   </button>
+                  {rfmFilter !== 'at_risk' && rfmFilter !== 'all' && (
+                    <span className="px-2.5 py-1 rounded-md bg-blue-600 text-white ml-0.5">
+                      {rfmFilter}
+                    </span>
+                  )}
                 </div>
               </div>
               {rfmFilter === 'at_risk' && rfmRows.length === 0 ? (
@@ -726,9 +865,12 @@ export const AnalyticsPage: React.FC<Props> = ({ business, initialTab, onNavigat
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={profitability.by_category} margin={{ top: 6, right: 8, left: 4, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                      <XAxis dataKey="category" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(s) => formatShortLabel(String(s), 12)} tickLine={false} />
-                      <YAxis tick={{ fontSize: 11, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={54} />
-                      <Tooltip formatter={(v: any) => formatWholeCurrency(Number(v), business.currency)} />
+                      <XAxis dataKey="category" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(s) => formatShortLabel(String(s), 10)} interval="preserveStartEnd" minTickGap={16} tickLine={false} />
+                      <YAxis tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => formatCompactCurrency(v, business.currency)} axisLine={false} tickLine={false} width={52} />
+                      <Tooltip
+                        wrapperStyle={{ pointerEvents: 'none', maxWidth: '72vw', fontSize: '11px' }}
+                        formatter={(v: any) => formatWholeCurrency(Number(v), business.currency)}
+                      />
                       <Legend wrapperStyle={{ fontSize: 11 }} />
                       <Bar dataKey="revenue" name="Net Revenue" fill="#1E3A8A" radius={[4, 4, 0, 0]} />
                       <Bar dataKey="cogs" name="COGS" fill="#94A3B8" radius={[4, 4, 0, 0]} />

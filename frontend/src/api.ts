@@ -129,7 +129,7 @@ export async function downloadWithAuth(path: string, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-export async function fetchBlobUrl(path: string): Promise<string> {
+export async function fetchBlob(path: string): Promise<Blob> {
   const token = getToken();
   const res = await fetch(`${API_BASE}${path}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -137,6 +137,10 @@ export async function fetchBlobUrl(path: string): Promise<string> {
   if (!res.ok) {
     return handleError(res);
   }
-  const blob = await res.blob();
+  return res.blob();
+}
+
+export async function fetchBlobUrl(path: string): Promise<string> {
+  const blob = await fetchBlob(path);
   return URL.createObjectURL(blob);
 }

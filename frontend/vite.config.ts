@@ -6,12 +6,16 @@ export default defineConfig({
   plugins: [react()],
   build: {
     modulePreload: {
-      resolveDependencies: (_filename, deps) => deps.filter((dep) => !dep.includes('charts-vendor')),
+      resolveDependencies: (_filename, deps) =>
+        deps.filter((dep) => !dep.includes('charts-vendor') && !dep.includes('pdf-vendor')),
     },
     rollupOptions: {
       output: {
         manualChunks(id) {
           if (id.includes('node_modules')) {
+            if (id.includes('pdfjs-dist')) {
+              return 'pdf-vendor'
+            }
             if (id.includes('recharts') || id.includes('d3-') || id.includes('victory-vendor')) {
               return 'charts-vendor'
             }

@@ -157,10 +157,11 @@ dialog.iq-drawer::backdrop {
   scrollbar-width: none;
 }
 
-/* Accessible table region container with sticky headers */
+/* Accessible table region container — only contain horizontal overscroll so vertical touch scrolling chains cleanly to the page */
 .iq-table-wrap {
   overflow-x: auto;
   max-inline-size: 100%;
   scrollbar-gutter: stable;
-  overscroll-behavior: contain;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
 }

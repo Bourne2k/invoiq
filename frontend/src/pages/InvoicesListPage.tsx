@@ -9,7 +9,6 @@ import {
   Download,
   Eye,
   FileMinus2,
-  FileText,
   Globe,
   History,
   MoreHorizontal,
@@ -17,13 +16,13 @@ import {
   RotateCcw,
   Search,
   Trash2,
-  X,
 } from 'lucide-react';
-import { apiFetch, apiFetchWithHeaders, downloadWithAuth, fetchBlobUrl, formatINR } from '../api';
+import { apiFetch, apiFetchWithHeaders, downloadWithAuth, fetchBlob, formatINR } from '../api';
 import { NavIntent } from '../components/CommandPalette';
 import { CreditNoteModal } from '../components/CreditNoteModal';
 import { FollowUpModal } from '../components/FollowUpModal';
 import { PaymentModal } from '../components/PaymentModal';
+import { PdfPreviewModal } from '../components/PdfPreviewModal';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { Modal } from '../components/ui/Modal';
 import { TableSkeleton } from '../components/ui/Skeleton';
@@ -73,7 +72,7 @@ export const InvoicesListPage: React.FC<Props> = ({
   const [creditTarget, setCreditTarget] = useState<Invoice | null>(null);
   const [followUpTarget, setFollowUpTarget] = useState<Invoice | null>(null);
   const [historyTarget, setHistoryTarget] = useState<Invoice | null>(null);
-  const [pdfPreview, setPdfPreview] = useState<{ url: string; inv: Invoice } | null>(null);
+  const [pdfPreview, setPdfPreview] = useState<{ blob: Blob; url: string; inv: Invoice; theme: string } | null>(null);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     message: string;
@@ -118,6 +117,17 @@ export const InvoicesListPage: React.FC<Props> = ({
       .catch((e) => toast.error(e.message))
       .finally(() => setLoading(false));
   };
+
+  useEffect(() => {
+    if (initialStatusFilter !== undefined) setStatusFilter(initialStatusFilter || 'all');
+  }, [initialStatusFilter]);
+
+  useEffect(() => {
+    if (initialQuery !== undefined) {
+      setSearch(initialQuery);
+      setAppliedSearch(initialQuery);
+    }
+  }, [initialQuery]);
 
   useEffect(() => {
     setPage(1);
@@ -184,8 +194,9 @@ export const InvoicesListPage: React.FC<Props> = ({
   const handleOpenPreview = async (inv: Invoice) => {
     setOpenMenuId(null);
     try {
-      const url = await fetchBlobUrl(`/api/businesses/${business.id}/invoices/${inv.id}/pdf?theme=${theme}`);
-      setPdfPreview({ url, inv });
+      const blob = await fetchBlob(`/api/businesses/${business.id}/invoices/${inv.id}/pdf?theme=${theme}`);
+      const url = URL.createObjectURL(blob);
+      setPdfPreview({ blob, url, inv, theme });
     } catch (e: any) {
       toast.error(e.message);
     }
@@ -648,38 +659,14 @@ export const InvoicesListPage: React.FC<Props> = ({
         )}
       </Modal>
 
-      <Modal
-        open={pdfPreview != null}
+      <PdfPreviewModal
+        preview={pdfPreview}
         onClose={() => {
           if (pdfPreview) URL.revokeObjectURL(pdfPreview.url);
           setPdfPreview(null);
         }}
-        labelledBy="pdf-preview-title"
-        size="xl"
-      >
-        {pdfPreview && (
-          <div className="h-[85dvh] flex flex-col">
-            <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between shrink-0">
-              <h2 id="pdf-preview-title" className="font-bold text-sm text-slate-900 flex items-center gap-2">
-                <FileText className="w-4 h-4 text-blue-600" />
-                PDF Preview — {pdfPreview.inv.invoice_number} ({theme.replace('_', ' ')})
-              </h2>
-              <button
-                type="button"
-                onClick={() => {
-                  URL.revokeObjectURL(pdfPreview.url);
-                  setPdfPreview(null);
-                }}
-                className="p-1.5 rounded-lg hover:bg-slate-100"
-                aria-label="Close preview"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <iframe src={pdfPreview.url} className="flex-1 w-full" title="Invoice PDF Preview" />
-          </div>
-        )}
-      </Modal>
+        onError={(msg) => toast.error(msg)}
+      />
 
       <ConfirmDialog
         open={confirmState != null}

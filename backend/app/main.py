@@ -1,6 +1,10 @@
 import logging
+import mimetypes
 import os
 from pathlib import Path
+
+# Ensure .mjs ES module workers (e.g. pdf.js) always serve with a JS MIME type on slim Linux/Windows
+mimetypes.add_type("application/javascript", ".mjs")
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware

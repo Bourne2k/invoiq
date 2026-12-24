@@ -229,27 +229,27 @@ export const InvoicePreview: React.FC<Props> = ({
     <div className="bg-white rounded-xl border border-slate-200 shadow-md overflow-hidden text-xs text-slate-800">
       {/* Header */}
       <div
-        className="px-6 py-5 flex justify-between items-start gap-4"
+        className="px-4 sm:px-6 py-4 sm:py-5 flex flex-col sm:flex-row sm:justify-between sm:items-start gap-3"
         style={isMinimal ? { borderBottom: `3px solid ${accent}` } : { backgroundColor: accent, color: '#ffffff' }}
       >
-        <div>
-          <div className="text-lg font-bold tracking-tight" style={isMinimal ? { color: accent } : {}}>
+        <div className="min-w-0">
+          <div className="text-base sm:text-lg font-bold tracking-tight break-words" style={isMinimal ? { color: accent } : {}}>
             {business.name}
           </div>
           <div className={`text-[11px] mt-0.5 max-w-xs ${isMinimal ? 'text-slate-500' : 'text-white/80'}`}>
             {business.address}
           </div>
           {business.gstin_or_tax_id && (
-            <div className={`text-[11px] mt-1 font-medium ${isMinimal ? 'text-slate-600' : 'text-white/90'}`}>
+            <div className={`text-[11px] mt-1 font-medium break-all ${isMinimal ? 'text-slate-600' : 'text-white/90'}`}>
               GSTIN: {business.gstin_or_tax_id} (State {business.state_code})
             </div>
           )}
         </div>
-        <div className="text-right">
-          <div className="text-base font-extrabold tracking-wide" style={isMinimal ? { color: accent } : {}}>
+        <div className="sm:text-right shrink-0">
+          <div className="text-sm sm:text-base font-extrabold tracking-wide" style={isMinimal ? { color: accent } : {}}>
             {docTitle}
           </div>
-          <div className={`text-[11px] mt-1 ${isMinimal ? 'text-slate-600' : 'text-white/90'}`}>
+          <div className={`text-[11px] mt-0.5 sm:mt-1 ${isMinimal ? 'text-slate-600' : 'text-white/90'}`}>
             No: <span className="font-semibold">{invoiceNumber || 'AUTO-GENERATED'}</span>
           </div>
           <div className={`text-[11px] ${isMinimal ? 'text-slate-500' : 'text-white/80'}`}>
@@ -260,7 +260,7 @@ export const InvoicePreview: React.FC<Props> = ({
 
       {/* LUT Export Declaration Banner */}
       {supplyType === 'export_lut' && (
-        <div className="mx-6 mt-3 px-3 py-2 rounded-lg bg-blue-50 border border-blue-200 text-[10px] text-blue-900 flex items-center gap-2">
+        <div className="mx-4 sm:mx-6 mt-3 px-3 py-2 rounded-lg bg-blue-50 border border-blue-200 text-[10px] text-blue-900 flex items-center gap-2">
           <Globe className="w-4 h-4 text-blue-600 shrink-0" />
           <span>
             <b>SUPPLY MEANT FOR EXPORT UNDER LUT WITHOUT PAYMENT OF IGST (0% GST).</b>
@@ -270,15 +270,15 @@ export const InvoicePreview: React.FC<Props> = ({
       )}
 
       {/* Bill To & Dynamic Metadata */}
-      <div className="px-6 py-4 grid grid-cols-2 gap-4 border-b border-slate-100 bg-slate-50/50">
-        <div>
+      <div className="px-4 sm:px-6 py-3.5 sm:py-4 grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 border-b border-slate-100 bg-slate-50/50">
+        <div className="min-w-0">
           <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Bill To</div>
           {client ? (
             <div className="mt-1">
-              <div className="font-bold text-slate-900 text-sm">{client.company_name || client.name}</div>
+              <div className="font-bold text-slate-900 text-sm break-words">{client.company_name || client.name}</div>
               {client.company_name && <div className="text-slate-600">Attn: {client.name}</div>}
               <div className="text-slate-500 text-[11px]">{client.billing_address}</div>
-              <div className="text-slate-600 text-[11px] mt-0.5">
+              <div className="text-slate-600 text-[11px] mt-0.5 break-all">
                 {client.state_code === '96' ? `${client.country || 'Export'} (Code 96)` : `State: ${client.state_code}`}
                 {client.tax_id ? ` • Tax ID: ${client.tax_id}` : ''}
               </div>
@@ -287,8 +287,8 @@ export const InvoicePreview: React.FC<Props> = ({
             <div className="mt-1 text-slate-400 italic">Select a client on the left...</div>
           )}
         </div>
-        <div className="text-right space-y-0.5">
-          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Supply & Workspace Details</div>
+        <div className="sm:text-right space-y-0.5 min-w-0">
+          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Supply &amp; Workspace Details</div>
           <div className="text-[11px] font-semibold text-blue-700">{supplyBadge}</div>
           {curr !== (business.currency || 'INR').toUpperCase() && (
             <div className="text-[11px] text-teal-700 font-medium">
@@ -297,7 +297,7 @@ export const InvoicePreview: React.FC<Props> = ({
           )}
           {config.header_fields.map((hf) =>
             metadata[hf.key] ? (
-              <div key={hf.key} className="text-[11px] text-slate-600">
+              <div key={hf.key} className="text-[11px] text-slate-600 break-words">
                 <span className="font-medium">{hf.label}:</span> {metadata[hf.key]}
               </div>
             ) : null
@@ -305,8 +305,41 @@ export const InvoicePreview: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Items Table (scrollable on narrow split panes so 7 columns never clip) */}
-      <div className="px-4 py-3.5 iq-table-wrap">
+      {/* Items: stacked compact cards on mobile (zero horizontal clipping or vertical scroll traps), classic 7-col table on sm+ */}
+      <div className="px-4 py-3 sm:hidden space-y-2.5">
+        <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400 border-b border-slate-200 pb-1.5">
+          <span>Items ({computedLines.length})</span>
+          <span>Line Total</span>
+        </div>
+        {computedLines.map((it, idx) => (
+          <div key={idx} className="pb-2.5 border-b border-slate-100 last:border-b-0 last:pb-0">
+            <div className="flex items-start justify-between gap-3">
+              <div className="font-semibold text-xs text-slate-900 leading-snug min-w-0 break-words">
+                {it.item_name || 'Untitled item'}
+              </div>
+              <div className="font-bold text-xs text-slate-900 tabular-nums whitespace-nowrap shrink-0">
+                {formatINR(it.line_total, curr)}
+              </div>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-slate-500 tabular-nums">
+              {it.hsn_sac_code && (
+                <span>
+                  {config.tax_code_label}: <span className="font-mono text-slate-600">{it.hsn_sac_code}</span>
+                </span>
+              )}
+              <span>
+                {it.quantity} {it.unit_label} &times; {formatINR(it.unit_price, curr)}
+              </span>
+              {Number(it.discount_pct || 0) > 0 && (
+                <span className="text-emerald-700 font-medium">-{it.discount_pct}% disc</span>
+              )}
+              <span>{it.effective_tax_rate}% tax</span>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="hidden sm:block px-4 py-3.5 iq-table-wrap">
         <table className="w-full text-[11px] text-left border-collapse">
           <thead>
             <tr className="border-b border-slate-200 text-[9.5px] uppercase text-slate-500">
@@ -322,7 +355,7 @@ export const InvoicePreview: React.FC<Props> = ({
           <tbody className="divide-y divide-slate-100 tabular-nums">
             {computedLines.map((it, idx) => (
               <tr key={idx}>
-                <td className="py-2 pr-1.5 font-medium text-slate-800 max-w-[140px]">{it.item_name || 'Untitled item'}</td>
+                <td className="py-2 pr-1.5 font-medium text-slate-800 max-w-[160px] break-words">{it.item_name || 'Untitled item'}</td>
                 <td className="py-2 px-1 text-slate-500 whitespace-nowrap">{it.hsn_sac_code || '-'}</td>
                 <td className="py-2 px-1 text-right whitespace-nowrap">{it.quantity} {it.unit_label}</td>
                 <td className="py-2 px-1 text-right whitespace-nowrap">{formatINR(it.unit_price, curr)}</td>
@@ -335,9 +368,9 @@ export const InvoicePreview: React.FC<Props> = ({
         </table>
       </div>
 
-      {/* Bottom Totals & Real UPI QR or Wire Details */}
-      <div className="px-6 pb-5 grid grid-cols-12 gap-3 items-start">
-        <div className="col-span-7 min-w-0">
+      {/* Bottom Totals & Real UPI QR or Wire Details (Totals first & full-width on mobile so numbers never clip) */}
+      <div className="px-4 sm:px-6 pb-4 sm:pb-5 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100 grid grid-cols-1 sm:grid-cols-12 gap-3.5 sm:gap-3 items-start">
+        <div className="order-2 sm:order-1 sm:col-span-7 min-w-0">
           {hasRealUpi ? (
             <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center gap-2.5 overflow-hidden">
               <div className="p-1 bg-white rounded border border-slate-200 shrink-0">
@@ -352,7 +385,7 @@ export const InvoicePreview: React.FC<Props> = ({
                   <span>UPI Instant Pay</span>
                   <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-bold uppercase shrink-0">Live</span>
                 </div>
-                <div className="text-[10px] font-mono text-blue-700 break-all leading-snug">{business.upi_id}</div>
+                <div className="text-[10.5px] font-mono text-blue-700 break-all leading-snug">{business.upi_id}</div>
                 <div className="text-[10px] text-slate-500 leading-tight">
                   {business.upi_qr_lock_amount !== false ? 'Exact amount pre-filled' : 'Open amount in UPI app'}
                 </div>
@@ -377,37 +410,37 @@ export const InvoicePreview: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="col-span-5 min-w-0 space-y-1 text-[11px] tabular-nums">
-          <div className="flex justify-between"><span className="text-slate-500">Subtotal</span><span>{formatINR(subtotal, curr)}</span></div>
+        <div className="order-1 sm:order-2 sm:col-span-5 min-w-0 space-y-1 text-[11px] tabular-nums">
+          <div className="flex justify-between gap-2"><span className="text-slate-500">Subtotal</span><span className="whitespace-nowrap">{formatINR(subtotal, curr)}</span></div>
           {discountTotal > 0 && (
-            <div className="flex justify-between text-emerald-700"><span>Discounts</span><span>-{formatINR(discountTotal, curr)}</span></div>
+            <div className="flex justify-between gap-2 text-emerald-700"><span>Discounts</span><span className="whitespace-nowrap">-{formatINR(discountTotal, curr)}</span></div>
           )}
           {supplyType === 'export_lut' ? (
-            <div className="flex justify-between text-blue-700"><span>GST (Export LUT 0%)</span><span>{formatINR(0, curr)}</span></div>
+            <div className="flex justify-between gap-2 text-blue-700"><span>GST (Export LUT 0%)</span><span className="whitespace-nowrap">{formatINR(0, curr)}</span></div>
           ) : supplyType === 'exempt' ? (
-            <div className="flex justify-between text-slate-500"><span>Tax (Exempt 0%)</span><span>{formatINR(0, curr)}</span></div>
+            <div className="flex justify-between gap-2 text-slate-500"><span>Tax (Exempt 0%)</span><span className="whitespace-nowrap">{formatINR(0, curr)}</span></div>
           ) : isIntra ? (
             <>
-              <div className="flex justify-between"><span className="text-slate-500">CGST</span><span>{formatINR(cgst, curr)}</span></div>
-              <div className="flex justify-between"><span className="text-slate-500">SGST</span><span>{formatINR(sgst, curr)}</span></div>
+              <div className="flex justify-between gap-2"><span className="text-slate-500">CGST</span><span className="whitespace-nowrap">{formatINR(cgst, curr)}</span></div>
+              <div className="flex justify-between gap-2"><span className="text-slate-500">SGST</span><span className="whitespace-nowrap">{formatINR(sgst, curr)}</span></div>
             </>
           ) : (
-            <div className="flex justify-between"><span className="text-slate-500">IGST</span><span>{formatINR(igst, curr)}</span></div>
+            <div className="flex justify-between gap-2"><span className="text-slate-500">IGST</span><span className="whitespace-nowrap">{formatINR(igst, curr)}</span></div>
           )}
           {Object.entries(extraCharges).map(([k, v]) =>
             v ? (
-              <div key={k} className={`flex justify-between ${isDeductionKey(k) ? 'text-amber-700' : ''}`}>
-                <span className="text-slate-500 capitalize">{k.replace(/_/g, ' ')}</span>
-                <span>{isDeductionKey(k) ? `-${formatINR(Math.abs(Number(v)), curr)}` : formatINR(Number(v), curr)}</span>
+              <div key={k} className={`flex justify-between gap-2 ${isDeductionKey(k) ? 'text-amber-700' : ''}`}>
+                <span className="text-slate-500 capitalize truncate">{k.replace(/_/g, ' ')}</span>
+                <span className="whitespace-nowrap">{isDeductionKey(k) ? `-${formatINR(Math.abs(Number(v)), curr)}` : formatINR(Number(v), curr)}</span>
               </div>
             ) : null
           )}
           {tdsAmt > 0 && (
-            <div className="flex justify-between text-amber-700"><span>TDS Withholding ({tdsPct}%)</span><span>-{formatINR(tdsAmt, curr)}</span></div>
+            <div className="flex justify-between gap-2 text-amber-700"><span>TDS ({tdsPct}%)</span><span className="whitespace-nowrap">-{formatINR(tdsAmt, curr)}</span></div>
           )}
-          <div className="flex justify-between font-bold text-sm pt-2 mt-1 border-t border-slate-200" style={{ color: accent }}>
-            <span>Grand Total</span>
-            <span>{formatINR(grandTotal, curr)}</span>
+          <div className="flex justify-between gap-2 font-bold text-sm pt-2 mt-1 border-t border-slate-200" style={{ color: accent }}>
+            <span className="whitespace-nowrap">Grand Total</span>
+            <span className="whitespace-nowrap">{formatINR(grandTotal, curr)}</span>
           </div>
           {curr !== (business.currency || 'INR').toUpperCase() && (
             <div className="text-right text-[10px] text-slate-500">
@@ -418,7 +451,7 @@ export const InvoicePreview: React.FC<Props> = ({
       </div>
 
       {(notes || terms) && (
-        <div className="px-6 py-3 bg-slate-50 border-t border-slate-100 text-[10px] text-slate-500 space-y-1">
+        <div className="px-4 sm:px-6 py-3 bg-slate-50 border-t border-slate-100 text-[10px] text-slate-500 space-y-1">
           {notes && <div><span className="font-semibold text-slate-700">Notes:</span> {notes}</div>}
           {terms && <div><span className="font-semibold text-slate-700">Terms:</span> {terms}</div>}
         </div>

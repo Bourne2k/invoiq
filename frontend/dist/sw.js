@@ -1,5 +1,5 @@
 /* InvoIQ Service Worker — Safe App-Shell Caching with Live API Passthrough */
-const CACHE_NAME = 'invoiq-shell-v4';
+const CACHE_NAME = 'invoiq-shell-v5';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
